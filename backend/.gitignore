@@ -1,0 +1,81 @@
+# =====================================
+# Passport Studio — Git Ignore
+# =====================================
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+!.env.*.example
+
+# Node.js dependencies
+node_modules/
+.pnpm-store/
+.npm/
+.yarn/
+
+# Next.js build output
+.next/
+out/
+.vercel/
+*.tsbuildinfo
+next-env.d.ts
+
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python cache and compiled files
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Python packaging
+build/
+dist/
+*.egg-info/
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.temp
+*.log
+.DS_Store
+Thumbs.db
+
+# IDE settings
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Uploaded and processed photographs
+uploads/
+processed/
+outputs/
+exports/
+generated/
+media/tmp/
+
+# Local model files
+*.onnx
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+
+# Local verification artifacts
+verification-output/
+test-output/

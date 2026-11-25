@@ -1,0 +1,59 @@
+node_modules/
+.next/
+__pycache__/
+.venv/
+.env
+*.pyc
+.DS_Store
+
+# Python environments and tooling caches
+venv/
+env/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Build and test outputs
+out/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+*.log
+
+# Local credentials and secrets
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+secrets/
+credentials*.json
+
+# Private uploads, processed photographs and verification exports
+uploads/
+tmp/
+temp/
+processed/
+processed_photos/
+exports/
+output/
+artifacts/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.heic
+*.pdf
+*.docx
+.envrc
+secrets.*
+credentials.*
+*.p12
+*.pfx
+
+# Next.js alternate build dir
+.next-build/
