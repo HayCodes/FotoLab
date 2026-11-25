@@ -658,6 +658,29 @@ class BodyExtendTests(unittest.TestCase):
         body=ext[...,3]==255
         self.assertLess(abs(ext[...,:3][body].mean()-40),12)                   # clothing colour continues
 
+    def test_extension_has_no_repeating_bands(self):
+        from PIL import Image
+        image,fg=self._photo()
+        rgb=np.asarray(image).copy(); a=np.asarray(fg)[...,3]
+        yy=np.arange(400)[:,None]
+        fold=(18*np.sin(yy/3.)).astype(np.int16)      # strong horizontal folds in the band
+        rgb=np.where(a[...,None]==255,np.clip(rgb.astype(np.int16)+fold[...,None],0,255),rgb).astype(np.uint8)
+        image,fg=Image.fromarray(rgb),Image.fromarray(np.dstack([rgb,a]),'RGBA')
+        out,fg2,added=e._extend_body(image,fg,(.35,.45,.3,.3),140.,e.photo_pixels(e.PRESETS['40x60']))
+        ext=np.asarray(out,dtype=float)[image.height+20:,170:230].mean((1,2))
+        self.assertLess(ext.std(),1.8)                   # folds are not copied down as bands
+
+    def test_shirt_reaches_frame_edge_below_shoulders(self):
+        image,fg=self._photo()
+        A=np.asarray(fg).copy(); A[340:,:90,3]=0         # arm pulls away from the left edge
+        from PIL import Image
+        fg=Image.fromarray(A,'RGBA')
+        out,fg2=e._fill_body_to_frame(image,fg,(30,0,370,400),300)   # body touches x=30 from y≈310
+        B=np.asarray(fg2)[...,3]
+        self.assertTrue((B[340:,30:90]==255).all())            # no background wedge at the edge
+        self.assertFalse(B[:260,30].any())                  # beside the head stays background
+        self.assertLess(abs(np.asarray(fg2)[340:,30:90,:3][...,0].mean()-40),12)
+
     def test_sides_extend_shoulders_not_head(self):
         image,fg=self._photo()
         image,fg=image.crop((50,0,350,400)),fg.crop((50,0,350,400))   # narrow: shoulders touch both edges

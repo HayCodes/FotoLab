@@ -645,6 +645,52 @@ def _shoulder_slope(foreground: Image.Image, face) -> tuple[float | None, str]:
     return float(np.clip(slope,-.1763,.1763)),'corrected'
 
 
+def _fabric_fill(rgb, known, hole, seed: int):
+    """Fill a narrow `hole` with clothing matching the `known` body around it.
+
+    Colour comes from normalised blurs of the known fabric at growing radii, so
+    it meets the real shirt without a seam; texture is real fabric taken from a
+    2-D offset of the shirt (whole patches, not row-by-row copies, which streak).
+    """
+    import numpy as np, cv2
+    H,W=hole.shape
+    rgb=rgb.astype(np.float32); m=known.astype(np.float32)
+    def gb(x,sig):
+        if sig<=6: return cv2.GaussianBlur(x,(0,0),sig)
+        f=sig/4; sw,sh=max(1,int(W/f)),max(1,int(H/f))
+        y=cv2.GaussianBlur(cv2.resize(x,(sw,sh),interpolation=cv2.INTER_AREA),(0,0),4)
+        return cv2.resize(y,(W,H),interpolation=cv2.INTER_LINEAR)
+    def nblur(sig):
+        w=gb(m,sig)
+        return gb(rgb*m[...,None],sig)/np.maximum(w,1e-4)[...,None],w
+    s=max(2.,min(H,W)*.012)
+    # Coarse to fine, each level blended in by how much known fabric it sees (no steps).
+    mid=np.broadcast_to(rgb[known].mean(0) if known.any() else np.zeros(3,np.float32),rgb.shape).copy()
+    for sig in (s*27,s*9,s*3,s):
+        v,w=nblur(sig); c=np.clip(w/.3,0,1)[...,None]
+        mid=mid*(1-c)+v*c
+    low,_=nblur(s)
+    detail=(rgb-low)
+    rng=np.random.default_rng(seed)
+    det=np.zeros_like(rgb); left=hole.copy()
+    ys,xs=np.nonzero(hole)
+    r=max(8,int(min(H,W)*.25))
+    for _ in range(4):
+        if not left.any(): break
+        best=None
+        for _ in range(40):
+            dy,dx=(int(v) for v in rng.integers(-r,r+1,2))
+            if abs(dx)<(xs.max()-xs.min())//2+2 and abs(dy)<(ys.max()-ys.min())//2+2: continue
+            cov=np.roll(known,(dy,dx),(0,1))&left
+            n=int(cov.sum())
+            if best is None or n>best[0]: best=(n,dy,dx,cov)
+        if not best or best[0]==0: break
+        _,dy,dx,cov=best
+        det[cov]=np.roll(detail,(dy,dx),(0,1))[cov]; left&=~cov
+    out=rgb.copy(); out[hole]=(mid+det)[hole]
+    return out
+
+
 EYE_MIN_HEADROOM=.06  # floor when nudging the crop for the eye line
 BODY_EXTEND_MAX=.6   # added rows, as a fraction of the source height
 BODY_CHIN_GAP=.25    # copied band starts this many face heights below the chin
@@ -694,13 +740,29 @@ def _extend_body(image: Image.Image, foreground: Image.Image, face, head_top: fl
     lo=cv2.GaussianBlur(rgb*m[...,None],(0,0),sg)/np.maximum(wsum,1e-3)[...,None]
     inside=m[H-band:]>0
     mean=rgb[H-band:][inside].mean(0) if inside.any() else rgb[H-1].mean(0)
-    trust=np.clip(wsum/.2,0,1)[...,None]
+    trust=np.clip(wsum/.02,0,1)[...,None]   # fall back to the mean only far from any fabric
     lo=lo*trust+mean*(1-trust)
-    detail=(rgb-lo)*m[...,None]
-    k1=idx%band; k2=(idx+band//2)%band
-    w1=(1-np.abs(2*k1/band-1))[:,None,None]
-    tex=detail[H-band+k1]*w1+detail[H-band+k2]*(1-w1)
-    tex=tex*1.15+lo[H-1][None]
+    # Only fine fabric grain is carried down: folds and shading (mid frequencies)
+    # repeated row after row read as horizontal bands, most visibly on dark cloth.
+    sf=max(1.5,H*.004)
+    ws=cv2.GaussianBlur(m,(0,0),sf)
+    mid=cv2.GaussianBlur(rgb*m[...,None],(0,0),sf)/np.maximum(ws,1e-3)[...,None]
+    md=cv2.erode(m,np.ones((9,9),np.uint8))  # keep creases at the outline (arm seams) out
+    detail=(rgb-mid)*md[...,None]
+    sd=float(detail[H-band:][md[H-band:]>0].std()) if (md[H-band:]>0).any() else 1.
+    detail=np.clip(detail,-2.5*sd,2.5*sd)          # isolated strong edges would streak
+    # Irregular cross-faded blocks from the band, so nothing repeats on a fixed period.
+    rng=np.random.default_rng(band*7919+W)
+    bh=max(8,min(band,band//2+4)); step=max(2,bh//2)
+    win=np.hanning(bh+2)[1:-1][:,None,None].astype(np.float32)
+    acc=np.zeros((need+f+bh,W,3),np.float32); wacc=np.zeros((need+f+bh,1,1),np.float32)
+    for y0 in range(-step,need+f,step):
+        o=int(rng.integers(0,band-bh+1)); s0=max(0,y0)
+        blk=detail[H-band+o:H-band+o+bh]
+        blk=np.roll(blk,int(rng.integers(-bh,bh+1)),axis=1)*m[H-1][None,:,None]
+        acc[s0:y0+bh]+=(blk*win)[s0-y0:]; wacc[s0:y0+bh]+=win[s0-y0:]
+    tex=acc[:need+f]/np.maximum(wacc[:need+f],1e-3)
+    tex=tex+lo[H-1][None]
     t=((np.arange(f)+1)/(f+1))[:,None,None]
     blend=rgb[H-f:H]*(1-t)+tex[:f]*t
     tex=tex[f:]; idx=idx[:need]
@@ -711,9 +773,6 @@ def _extend_body(image: Image.Image, foreground: Image.Image, face, head_top: fl
     for y in range(H-band,H):
         c=np.nonzero(a[y]>=128)[0]
         if len(c): ys.append(y); Ls.append(c[0]); Rs.append(c[-1])
-    soft=cv2.GaussianBlur(tex,(0,0),max(1.,band*.08))
-    t=np.clip(idx/max(1,band),0,1)[:,None,None]*.6
-    tex=tex*(1-t)+soft*t
     xs=np.arange(W)[None,:]
     yy=H+np.arange(need)
     if len(ys)>=4:
@@ -727,6 +786,43 @@ def _extend_body(image: Image.Image, foreground: Image.Image, face, head_top: fl
     base[H-f:H]=np.where(fg[H-f:H,:,3:]>=250,blend,base[H-f:H])
     img2=Image.fromarray(np.clip(np.concatenate([base,tex],0),0,255).astype(np.uint8),'RGB')
     return img2,fg2,need-trim
+
+
+def _fill_body_to_frame(image: Image.Image, foreground: Image.Image, box, row0: int):
+    """Close background left between the clothing and the photo's side edges.
+
+    Below the first row where the body touches a side of the crop, the clothing
+    runs to that edge; gaps under the arm are filled by mirroring fabric from the
+    same row across the body's outline. Rows above that (head, neck, the air
+    above the shoulders) are untouched.
+    """
+    import numpy as np
+    fg=np.asarray(foreground.convert('RGBA'),dtype=np.float32).copy()
+    base=np.asarray(image.convert('RGB'),dtype=np.float32).copy()
+    H,W=fg.shape[:2]
+    x0,x1=max(0,int(box[0])),min(W,int(np.ceil(box[2])))
+    y1=min(H,int(np.ceil(box[3]))); row0=max(0,int(row0))
+    import cv2
+    a=fg[...,3]; hm=np.zeros((H,W),bool)
+    for side in (0,1):
+        cols=np.arange(x0,x1) if side==0 else np.arange(x1-1,x0-1,-1)
+        touch=np.nonzero(a[row0:y1,cols[0]]>=128)[0]
+        if not len(touch):
+            continue
+        for y in range(row0+touch[0],y1):
+            body=np.nonzero(a[y,cols]>=200)[0]
+            if len(body) and 0<body[0]<=(x1-x0)*.35:
+                hm[y,cols[:body[0]+2]]=True
+    changed=bool(hm.any())
+    if changed:
+        known=cv2.erode((a>=250).astype(np.uint8),np.ones((5,5),np.uint8))>0
+        known[:row0]=False; known&=~hm
+        rgb=_fabric_fill(fg[...,:3],known,hm,seed=int(hm.sum()))
+        fg[...,:3]=np.where(hm[...,None],rgb,fg[...,:3]); base=np.where(hm[...,None],rgb,base); fg[...,3][hm]=255
+    if not changed:
+        return image,foreground
+    return (Image.fromarray(np.clip(base,0,255).astype(np.uint8),'RGB'),
+            Image.fromarray(np.clip(fg,0,255).astype(np.uint8),'RGBA'))
 
 
 SIDE_EXTEND_MAX=.2    # added columns per side, as a fraction of the source width
@@ -755,22 +851,8 @@ def _extend_sides(image: Image.Image, foreground: Image.Image, face, head_top: f
 
     def grow(fg,base):
         # Extend to the left of column 0.
-        rgb,a=fg[...,:3],fg[...,3]
+        a=fg[...,3]
         band=max(8,int(W*.15))
-        m=cv2.erode((a>=250).astype(np.float32),np.ones((5,5),np.uint8))
-        sg=max(2.,band*.15)
-        wsum=cv2.GaussianBlur(m,(0,0),sg)
-        lo=cv2.GaussianBlur(rgb*m[...,None],(0,0),sg)/np.maximum(wsum,1e-3)[...,None]
-        inside=m[row0:,:band]>0
-        mean=rgb[row0:,:band][inside].mean(0) if inside.any() else rgb[H-1].mean(0)
-        trust=np.clip(wsum/.2,0,1)[...,None]
-        lo=lo*trust+mean*(1-trust)
-        detail=(rgb-lo)*m[...,None]
-        idx=np.arange(side)
-        k1=idx%band; k2=(idx+band//2)%band
-        w1=(1-np.abs(2*k1/band-1))[None,:,None]
-        tex=detail[:,k1]*w1+detail[:,k2]*(1-w1)
-        tex=tex[:,::-1]*1.15+lo[:,:1]
         # Shoulder line: top of the body in the edge band, extrapolated outward.
         cols=np.arange(band)
         body=a[row0:,:band]>=128
@@ -787,8 +869,18 @@ def _extend_sides(image: Image.Image, foreground: Image.Image, face, head_top: f
             new_a=np.clip((rows-edge[None,:])/1.5+.5,0,1)*255.
         else:
             new_a=np.zeros((H,side),np.float32)
-        ext=np.concatenate([tex,new_a[...,None]],2)
-        return np.concatenate([ext,fg],1),np.concatenate([tex,base],1)
+        full=np.concatenate([np.concatenate([np.zeros((H,side,3),np.float32),new_a[...,None]],2),fg],1)
+        b=np.concatenate([np.zeros((H,side,3),np.float32),base],1)
+        if not (new_a>0).any():
+            return full,b
+        k=max(3,int(W*.06))   # edge glow / matting halo at the old edge is re-synthesised too
+        known=np.zeros(full.shape[:2],bool)
+        known[row0:,side:]=cv2.erode((a[row0:]>=250).astype(np.uint8),np.ones((5,5),np.uint8))>0
+        hole=np.zeros_like(known); hole[:,:side]=new_a>0; hole[:,side:side+k]=(a[:,:k]>=128)&hole[:,side-1:side]
+        known&=~hole
+        rgb=_fabric_fill(full[...,:3],known,hole,seed=band*104729+H)
+        full[...,:3]=np.where(hole[...,None],rgb,full[...,:3]); b=np.where(hole[...,None],rgb,b)
+        return full,b
 
     fg,base=grow(fg,base)
     f2,b2=grow(fg[:,::-1].copy(),base[:,::-1].copy())
@@ -800,17 +892,11 @@ def _extend_sides(image: Image.Image, foreground: Image.Image, face, head_top: f
     hole=(filled-a)>64
     if hole.any():
         fg[row0:,:,3]=filled
-        mask=np.zeros(fg.shape[:2],np.uint8); mask[row0:][hole]=255
-        # Copy real fabric from the same row, shifted in from the body side.
-        Wt=fg.shape[1]
-        for y in np.nonzero(mask.any(1))[0]:
-            xs=np.nonzero(mask[y])[0]
-            runs=np.split(xs,np.nonzero(np.diff(xs)>1)[0]+1)
-            for r in runs:
-                n=len(r); centre=r.mean()
-                src=r+n if centre<Wt/2 else r-n
-                src=np.clip(src,0,Wt-1)
-                fg[y,r,:3]=fg[y,src,:3]; base[y,r]=fg[y,src,:3]
+        hm=np.zeros(fg.shape[:2],bool); hm[row0:]=hole
+        known=cv2.erode((fg[...,3]>=250).astype(np.uint8),np.ones((5,5),np.uint8))>0
+        known[:row0]=False; known&=~hm
+        rgb=_fabric_fill(fg[...,:3],known,hm,seed=int(hm.sum()))
+        fg[...,:3]=np.where(hm[...,None],rgb,fg[...,:3]); base=np.where(hm[...,None],rgb,base)
     fg2=Image.fromarray(np.clip(fg,0,255).astype(np.uint8),'RGBA')
     img2=Image.fromarray(np.clip(base,0,255).astype(np.uint8),'RGB')
     return img2,fg2,side
@@ -1668,6 +1754,11 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
     except ValueError as exc:
         _add_warning(report,'insufficient_framing',str(exc),'error')
         raise PhotoValidationError(str(exc),report['warnings']) from exc
+    if (background=='solid' and foreground is not None and face is not None and face_centered
+            and zoom==1 and offset_x==0 and offset_y==0):
+        cf=crop_face
+        row0=(cf[1]+CHIN_IN_FACE*cf[3]+BODY_CHIN_GAP*cf[3])*image.height
+        image,foreground=_fill_body_to_frame(image,foreground,box,row0)
     if measured_head_top is not None:
         actual_headroom=(measured_head_top-box[1])/max(1,box[3]-box[1])
         if actual_headroom>.18 or actual_headroom<.025:
