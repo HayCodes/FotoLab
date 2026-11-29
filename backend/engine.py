@@ -1641,6 +1641,7 @@ def _composite_on_background(image: Image.Image, alpha: Image.Image, colour) -> 
 
 GREY_SAT_MAX=12       # 95th-percentile chroma below this: black-and-white photo
 EYE_CONTRAST_MIN=8.   # luminance std inside the eye openings; tinted lenses flatten it
+LOW_DPI=250           # source pixels per print inch below which a soft print is likely
 FACE_LUMA_MIN=50.     # mean face luminance below this: face too dark to print
 
 
@@ -1695,8 +1696,6 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
     if background=='solid':_rgb(bg_color)
     image=load_photo(raw)
     width,height=photo_pixels(PRESETS[preset])
-    if image.width<width or image.height<height:
-        _add_warning(report,'low_resolution','The source is smaller than the print output and will be enlarged; detail may be insufficient.')
     if min(image.size)<128:
         _add_warning(report,'insufficient_resolution','Upload a higher-resolution portrait; this photo is too small for reliable processing.','error')
         raise PhotoValidationError('The photo resolution is too low.',report['warnings'])
@@ -1865,7 +1864,19 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
     strands=None
     if auto_retouch and natural_retouch and geometry is not None and background=='solid' and foreground is not None:
         strands=_strand_map(image,box,(width,height),float(geometry['face'][2])*load_width)
+    # Print sharpness depends on how many source pixels the crop holds: under
+    # ~250 per inch the enlargement shows. Say what size of photo would do.
+    spec_=PRESETS[preset]; up=height/max(1.,box[3]-box[1])
+    eff_dpi=(box[3]-box[1])/(spec_.height_mm/25.4)
+    report['source_dpi']=round(float(eff_dpi))
+    if eff_dpi<LOW_DPI:
+        need=int(np.ceil(image.height*LOW_DPI/eff_dpi/100)*100) if eff_dpi>0 else 0
+        report['warnings']=[w for w in report['warnings'] if w['code']!='low_face_resolution']
+        _add_warning(report,'low_resolution',f"This photo has about {eff_dpi:.0f} pixels per inch at print size, so it may print soft. For a sharp {spec_.name} print, use a photo at least {need} pixels tall (any recent phone camera is enough).")
     image=image.crop(box).resize((width,height),Image.Resampling.LANCZOS)  # out-of-source rows have alpha 0
+    if up>1.5:   # restore some edge crispness lost to enlargement; mild, no halos
+        from PIL import ImageFilter
+        image=image.filter(ImageFilter.UnsharpMask(radius=min(3.,.8*up),percent=35,threshold=3))
     alpha=foreground.getchannel('A').crop(box).resize((width,height),Image.Resampling.LANCZOS) if background=='solid' and foreground is not None else None
     if auto_retouch and face is not None:
         fx,fy,fw,fh=face
