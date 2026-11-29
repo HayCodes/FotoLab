@@ -753,3 +753,17 @@ class CaptureCheckTests(unittest.TestCase):
     def test_visible_eyes_on_dark_skin_pass(self):
         img,g=self._geometry(70,(95,70,55))
         self.assertFalse({'eyes_obscured','face_underexposed'}&self.codes(img,g))
+
+
+class CutMarkTests(unittest.TestCase):
+    def test_marks_frame_each_photo_without_touching_it(self):
+        photo=Image.new('RGB',e.photo_pixels(e.PRESETS['35x45']),'white')
+        sheet,n=e.make_sheet(photo,copies=4)
+        A=np.asarray(sheet)
+        pos=e.sheet_positions(photo,copies=4); pw,ph=photo.size
+        mask=np.zeros(A.shape[:2],bool)
+        for x,y in pos:
+            mask[y:y+ph,x:x+pw]=True
+            self.assertTrue((A[y:y+ph,x:x+pw]==255).all())       # photo pixels untouched
+        marks=(A[...,0]<255)&~mask
+        self.assertGreater(marks.sum(),n*4*20)                    # marks were drawn around the photos

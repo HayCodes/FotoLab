@@ -1950,7 +1950,34 @@ def make_sheet(photo: Image.Image, *, spacing_mm: float = 0.0,
     sheet = Image.new("RGB", (PAPER_W, PAPER_H), "white")
     for position in positions:
         sheet.paste(photo.convert("RGB"), position)
+    _draw_cut_marks(sheet, positions, photo.size)
     return sheet, len(positions)
+
+
+def _draw_cut_marks(sheet: Image.Image, positions, size) -> None:
+    """Thin grey corner marks outside each photo, so white backgrounds can be cut
+    exactly. Marks stay in the gutters and margins and never touch a photo."""
+    from PIL import ImageDraw
+    pw, ph = size
+    mm = DPI / 25.4
+    off, length, width = round(.5*mm), round(2*mm), max(1, round(.1*mm))
+    rects = [(x, y, x+pw, y+ph) for x, y in positions]
+    draw = ImageDraw.Draw(sheet)
+
+    def clear(x0, y0, x1, y1):
+        x0, x1 = sorted((x0, x1)); y0, y1 = sorted((y0, y1))
+        return (x0 >= 0 and y0 >= 0 and x1 < sheet.width and y1 < sheet.height and
+                not any(x0 <= r[2] and x1 >= r[0]-1 and y0 <= r[3] and y1 >= r[1]-1 for r in rects))
+
+    for x0, y0, x1, y1 in rects:
+        for cx, sx in ((x0, -1), (x1-1, 1)):
+            for cy, sy in ((y0, -1), (y1-1, 1)):
+                # Horizontal mark continuing the top/bottom edge; vertical one continuing the side.
+                h = (cx+sx*off, cy, cx+sx*(off+length), cy)
+                v = (cx, cy+sy*off, cx, cy+sy*(off+length))
+                for line in (h, v):
+                    if clear(*line):
+                        draw.line(line, fill=(150, 150, 150), width=width)
 
 
 def image_bytes(image: Image.Image, kind: Literal["png", "jpg"] = "png") -> bytes:
