@@ -645,7 +645,15 @@ def _shoulder_slope(foreground: Image.Image, face) -> tuple[float | None, str]:
     return float(np.clip(slope,-.1763,.1763)),'corrected'
 
 
-def _fabric_fill(rgb, known, hole, seed: int):
+def _collar_zone(shape, left: float, right: float, bottom: float):
+    """Neck, collar and placket area under the face: never used as texture source."""
+    import numpy as np
+    z=np.zeros(shape,bool)
+    z[:max(0,int(bottom)),max(0,int(left)):max(0,int(right))]=True
+    return z
+
+
+def _fabric_fill(rgb, known, hole, seed: int, src=None):
     """Fill a narrow `hole` with clothing matching the `known` body around it.
 
     Colour comes from normalised blurs of the known fabric at growing radii, so
@@ -672,21 +680,42 @@ def _fabric_fill(rgb, known, hole, seed: int):
     low,_=nblur(s)
     detail=(rgb-low)
     rng=np.random.default_rng(seed)
-    det=np.zeros_like(rgb); left=hole.copy()
+    # Skip fabric with unusually strong structure (collar edges, seams, buttons,
+    # shadows); even patterns such as knit stripes spread their energy evenly.
+    e=cv2.GaussianBlur(np.abs(detail).sum(2),(0,0),s*4)
+    known=known if src is None else src    # colour above uses all fabric; texture only `src`
+    if known.sum()>50:
+        known=known&(e<=np.percentile(e[known],70)*1.15)
+    det=np.zeros_like(rgb); wsum=np.zeros(hole.shape,np.float32); left=hole.copy()
     ys,xs=np.nonzero(hole)
     r=max(8,int(min(H,W)*.25))
-    for _ in range(4):
+    # Take texture from fabric near the hole: a short horizontal reach keeps the
+    # collar, placket and buttons in the middle of the shirt from being copied out.
+    hw=int(xs.max()-xs.min())+1
+    rx=max(8,min(r,hw+int(W*.12)))
+    for it in range(8):
         if not left.any(): break
         best=None
-        for _ in range(40):
-            dy,dx=(int(v) for v in rng.integers(-r,r+1,2))
+        # Near-horizontal shifts first (vertical patterns stay lined up); wider
+        # vertical reach only for what they cannot cover.
+        ry0,ry1=(r//6,r//12) if it<5 else (r,r)
+        for _ in range(60):
+            dy,dx=int(rng.integers(-ry0,ry1+1)),int(rng.integers(-rx,rx+1))
             if abs(dx)<(xs.max()-xs.min())//2+2 and abs(dy)<(ys.max()-ys.min())//2+2: continue
             cov=np.roll(known,(dy,dx),(0,1))&left
             n=int(cov.sum())
             if best is None or n>best[0]: best=(n,dy,dx,cov)
-        if not best or best[0]==0: break
+        if not best or best[0]<max(20,left.sum()*.01):
+            if it<5: continue
+            break
         _,dy,dx,cov=best
-        det[cov]=np.roll(detail,(dy,dx),(0,1))[cov]; left&=~cov
+        # Feathered patch: soft weight that also reaches into neighbouring patches
+        # wherever this source is valid, so patch borders blend instead of cutting.
+        avail=(np.roll(known,(dy,dx),(0,1))&hole).astype(np.float32)
+        w=cv2.GaussianBlur(cov.astype(np.float32),(0,0),s*2.5)*avail
+        w=np.maximum(w,cov.astype(np.float32)*.5)
+        det+=np.roll(detail,(dy,dx),(0,1))*w[...,None]; wsum+=w; left&=~cov
+    det=det/np.maximum(wsum,1e-4)[...,None]
     out=rgb.copy(); out[hole]=(mid+det)[hole]
     return out
 
@@ -788,7 +817,7 @@ def _extend_body(image: Image.Image, foreground: Image.Image, face, head_top: fl
     return img2,fg2,need-trim
 
 
-def _fill_body_to_frame(image: Image.Image, foreground: Image.Image, box, row0: int):
+def _fill_body_to_frame(image: Image.Image, foreground: Image.Image, box, row0: int, face=None):
     """Close background left between the clothing and the photo's side edges.
 
     Below the first row where the body touches a side of the crop, the clothing
@@ -804,20 +833,46 @@ def _fill_body_to_frame(image: Image.Image, foreground: Image.Image, box, row0: 
     y1=min(H,int(np.ceil(box[3]))); row0=max(0,int(row0))
     import cv2
     a=fg[...,3]; hm=np.zeros((H,W),bool)
+    n=x1-x0
     for side in (0,1):
         cols=np.arange(x0,x1) if side==0 else np.arange(x1-1,x0-1,-1)
-        touch=np.nonzero(a[row0:y1,cols[0]]>=128)[0]
-        if not len(touch):
+        # The body counts as reaching this side once it comes within a small
+        # margin of it (sources often leave a sliver of wall beside the arm).
+        m=max(1,int(n*.15))
+        sub=a[row0:y1][:,cols]>=128
+        if not sub[:,:m].any():
             continue
-        for y in range(row0+touch[0],y1):
+        # Shoulder line per column (first body row), continued outward with the
+        # slope of the nearby shoulder so the filled clothing keeps a natural
+        # sloping top instead of a flat step.
+        band=max(m+4,int(n*.30))
+        has=sub[:,:band].any(0)
+        top=np.where(has,sub[:,:band].argmax(0),np.nan)+row0
+        ok=~np.isnan(top)
+        c=np.arange(band)
+        if ok.sum()>=4:
+            slope,icpt=np.polyfit(c[ok],top[ok],1)
+            slope=float(np.clip(slope,-1.2,-.4))        # rises toward the neck
+            ref=int(c[ok][0]); yref=float(top[ok][0])
+            start=np.where(ok,top,yref+slope*(c-ref))
+            start=np.minimum(start,yref+slope*(c-ref)) if ref>0 else start
+        else:
+            start=np.full(band,float(row0))
+        for y in range(row0,y1):
             body=np.nonzero(a[y,cols]>=200)[0]
-            if len(body) and 0<body[0]<=(x1-x0)*.35:
-                hm[y,cols[:body[0]+2]]=True
+            if len(body) and 0<body[0]<=n*.35:
+                g=np.arange(body[0]+2)
+                g=g[(g>=band)|(y>=start[np.minimum(g,band-1)])]
+                hm[y,cols[g]]=True
     changed=bool(hm.any())
     if changed:
         known=cv2.erode((a>=250).astype(np.uint8),np.ones((5,5),np.uint8))>0
         known[:row0]=False; known&=~hm
-        rgb=_fabric_fill(fg[...,:3],known,hm,seed=int(hm.sum()))
+        src=known
+        if face is not None:
+            fx,fy,fw,fh=face
+            src=known&~_collar_zone(known.shape,(fx-.2*fw)*W,(fx+1.2*fw)*W,(fy+(CHIN_IN_FACE+1.1)*fh)*H)
+        rgb=_fabric_fill(fg[...,:3],known,hm,seed=int(hm.sum()),src=src)
         fg[...,:3]=np.where(hm[...,None],rgb,fg[...,:3]); base=np.where(hm[...,None],rgb,base); fg[...,3][hm]=255
     if not changed:
         return image,foreground
@@ -849,7 +904,8 @@ def _extend_sides(image: Image.Image, foreground: Image.Image, face, head_top: f
     base=np.asarray(image.convert('RGB'),dtype=np.float32)
     row0=int(chin+BODY_CHIN_GAP*fh*H)
 
-    def grow(fg,base):
+    collar_y=(fy+(CHIN_IN_FACE+1.1)*fh)*H
+    def grow(fg,base,lr):
         # Extend to the left of column 0.
         a=fg[...,3]
         band=max(8,int(W*.15))
@@ -861,7 +917,7 @@ def _extend_sides(image: Image.Image, foreground: Image.Image, face, head_top: f
         ok=~np.isnan(ytop)
         if ok.sum()>=4 and ok[:6].all():         # the body must actually reach the edge
             slope,icpt=np.polyfit(cols[ok],ytop[ok],1)
-            slope=float(np.clip(-slope,.15,1.2))   # rises toward the neck, falls outward
+            slope=float(np.clip(-slope,.4,1.2))   # rises toward the neck, falls outward
             y0=float(np.nanmedian(ytop[:6])) if ok[:6].any() else float(icpt)
             d=np.arange(side,0,-1)                 # distance outward for each new column
             edge=y0+slope*d
@@ -878,12 +934,14 @@ def _extend_sides(image: Image.Image, foreground: Image.Image, face, head_top: f
         known[row0:,side:]=cv2.erode((a[row0:]>=250).astype(np.uint8),np.ones((5,5),np.uint8))>0
         hole=np.zeros_like(known); hole[:,:side]=new_a>0; hole[:,side:side+k]=(a[:,:k]>=128)&hole[:,side-1:side]
         known&=~hole
-        rgb=_fabric_fill(full[...,:3],known,hole,seed=band*104729+H)
+        rgb=_fabric_fill(full[...,:3],known,hole,seed=band*104729+H,
+                         src=known&~_collar_zone(known.shape,lr[0]+side,lr[1]+side,collar_y))
         full[...,:3]=np.where(hole[...,None],rgb,full[...,:3]); b=np.where(hole[...,None],rgb,b)
         return full,b
 
-    fg,base=grow(fg,base)
-    f2,b2=grow(fg[:,::-1].copy(),base[:,::-1].copy())
+    L0,R0=(fx-.2*fw)*W,(fx+1.2*fw)*W
+    fg,base=grow(fg,base,(L0,R0))
+    f2,b2=grow(fg[:,::-1].copy(),base[:,::-1].copy(),(W-1-R0,W-1-L0))
     fg,base=np.ascontiguousarray(f2[:,::-1]),np.ascontiguousarray(b2[:,::-1])
     # Below the shoulder line the body is solid: close pockets of background
     # left between the source silhouette and the continued clothing.
@@ -1581,6 +1639,33 @@ def _composite_on_background(image: Image.Image, alpha: Image.Image, colour) -> 
     return Image.composite(image,Image.new('RGB',image.size,colour),alpha)
 
 
+GREY_SAT_MAX=12       # 95th-percentile chroma below this: black-and-white photo
+EYE_CONTRAST_MIN=8.   # luminance std inside the eye openings; tinted lenses flatten it
+FACE_LUMA_MIN=50.     # mean face luminance below this: face too dark to print
+
+
+def _check_capture(image: Image.Image, geometry, report: dict):
+    """Problems only a new photo can fix: black-and-white, covered eyes, dark face."""
+    import numpy as np
+    sample=image.convert('RGB'); sample.thumbnail((800,800))
+    px=np.asarray(sample).astype(np.int16)
+    if np.percentile(px.max(2)-px.min(2),95)<GREY_SAT_MAX:   # chroma (HSV saturation is noisy in shadows)
+        _add_warning(report,'not_colour','This is a black-and-white photo. Passport photos must be in colour; use a colour original.','error')
+    if not geometry or 'points' not in geometry:
+        return
+    A=np.asarray(image.convert('L'),np.float32); P=np.asarray(geometry['points'])
+    def patch(idx):
+        q=P[idx]; x0,y0=np.floor(q.min(0)).astype(int); x1,y1=np.ceil(q.max(0)).astype(int)
+        return A[max(0,y0):y1+1,max(0,x0):x1+1].ravel()
+    eyes=np.concatenate([patch([33,133,159,145,160,144,158,153]),patch([362,263,386,374,385,380,387,373])])
+    if eyes.size>=20 and eyes.std()<EYE_CONTRAST_MIN:
+        _add_warning(report,'eyes_obscured','The eyes are not clearly visible, as with sunglasses or tinted lenses. Remove them and retake the photo with the eyes open and visible.','error')
+    fx,fy,fw,fh=geometry['face']; H,W=A.shape
+    core=A[int((fy+.3*fh)*H):int((fy+.9*fh)*H),int((fx+.2*fw)*W):int((fx+.8*fw)*W)]
+    if core.size and core.mean()<FACE_LUMA_MIN:
+        _add_warning(report,'face_underexposed','The face is too dark to show its features clearly. Retake facing a window or light, with no bright light behind you.','error')
+
+
 def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "original",
                  bg_color: str = "#ffffff", brightness: float = 1.0,
                  contrast: float = 1.0, sharpness: float = 1.0,
@@ -1685,6 +1770,7 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
                     _add_warning(report,'uncertain_straightening','Eye-line estimates disagree. The original angle has been retained.')
             elif angle is not None and abs(angle)>=3:
                 _add_warning(report,'tilt_review','The eye line may be tilted. The original head orientation has been preserved.')
+    _check_capture(image,geometry if face is not None else None,report)
     if natural_retouch:
         _add_warning(report,'natural_retouch_enabled','Studio skin cleanup removed shine and evened tone. Facial shape, moles and scars are unchanged; check the document authority’s editing rules.')
     load_width,load_height=image.size
@@ -1758,7 +1844,7 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
             and zoom==1 and offset_x==0 and offset_y==0):
         cf=crop_face
         row0=(cf[1]+CHIN_IN_FACE*cf[3]+BODY_CHIN_GAP*cf[3])*image.height
-        image,foreground=_fill_body_to_frame(image,foreground,box,row0)
+        image,foreground=_fill_body_to_frame(image,foreground,box,row0,cf)
     if measured_head_top is not None:
         actual_headroom=(measured_head_top-box[1])/max(1,box[3]-box[1])
         if actual_headroom>.18 or actual_headroom<.025:

@@ -681,6 +681,16 @@ class BodyExtendTests(unittest.TestCase):
         self.assertFalse(B[:260,30].any())                  # beside the head stays background
         self.assertLess(abs(np.asarray(fg2)[340:,30:90,:3][...,0].mean()-40),12)
 
+    def test_sliver_of_wall_beside_arm_is_closed(self):
+        image,fg=self._photo()
+        A=np.asarray(fg).copy(); A[:,:60,3]=0            # body never touches x=30: 30 px of wall
+        from PIL import Image
+        fg=Image.fromarray(A,'RGBA')
+        out,fg2=e._fill_body_to_frame(image,fg,(30,0,370,400),300)
+        B=np.asarray(fg2)[...,3]
+        self.assertTrue((B[380:,30:60]==255).all())             # clothing runs to the frame
+        self.assertFalse(B[:260,30].any())
+
     def test_sides_extend_shoulders_not_head(self):
         image,fg=self._photo()
         image,fg=image.crop((50,0,350,400)),fg.crop((50,0,350,400))   # narrow: shoulders touch both edges
@@ -709,3 +719,37 @@ class BodyExtendTests(unittest.TestCase):
         image,fg=self._photo()
         _,_,added=e._extend_body(image,fg,(.35,.1,.3,.3),5.,e.photo_pixels(e.PRESETS['35x45']))
         self.assertEqual(added,0)
+
+
+class CaptureCheckTests(unittest.TestCase):
+    """Photos only a retake can fix are flagged as errors."""
+
+    def _geometry(self, eye_value, face_value, eye_texture=True):
+        A=np.full((400,300,3),200,np.uint8)
+        A[100:300,75:225]=face_value
+        pts=np.zeros((478,2),np.float32); pts[:]=(150,200)
+        right=[33,133,159,145,160,144,158,153]; left=[362,263,386,374,385,380,387,373]
+        for idx,x0 in ((right,100),(left,170)):
+            for k,i in enumerate(idx): pts[i]=(x0+(k%4)*10,150+(k//4)*10)
+            patch=A[150:161,x0:x0+31]
+            patch[:]=eye_value
+            if eye_texture: patch[3:8,10:20]=255; patch[4:7,13:17]=10
+        return Image.fromarray(A),{'points':pts,'face':(.25,.25,.5,.5)}
+
+    def codes(self, image, geometry=None):
+        r={'warnings':[]}; e._check_capture(image,geometry,r)
+        return {w['code'] for w in r['warnings']}
+
+    def test_black_and_white_photo_is_rejected(self):
+        grey=Image.fromarray(np.tile(np.linspace(0,255,300,dtype=np.uint8),(400,1))).convert('RGB')
+        self.assertIn('not_colour',self.codes(grey))
+        img,_=self._geometry(60,(150,110,90))
+        self.assertNotIn('not_colour',self.codes(img))
+
+    def test_sunglasses_and_dark_face_are_rejected(self):
+        img,g=self._geometry(20,(30,25,22),eye_texture=False)
+        self.assertTrue({'eyes_obscured','face_underexposed'}<=self.codes(img,g))
+
+    def test_visible_eyes_on_dark_skin_pass(self):
+        img,g=self._geometry(70,(95,70,55))
+        self.assertFalse({'eyes_obscured','face_underexposed'}&self.codes(img,g))
