@@ -682,7 +682,7 @@ def _fabric_fill(rgb, known, hole, seed: int, src=None):
     rng=np.random.default_rng(seed)
     # Skip fabric with unusually strong structure (collar edges, seams, buttons,
     # shadows); even patterns such as knit stripes spread their energy evenly.
-    e=cv2.GaussianBlur(np.abs(detail).sum(2),(0,0),s*4)
+    e=gb(np.abs(detail).sum(2),s*4)
     known=known if src is None else src    # colour above uses all fabric; texture only `src`
     if known.sum()>50:
         known=known&(e<=np.percentile(e[known],70)*1.15)
@@ -699,20 +699,22 @@ def _fabric_fill(rgb, known, hole, seed: int, src=None):
         # Near-horizontal shifts first (vertical patterns stay lined up); wider
         # vertical reach only for what they cannot cover.
         ry0,ry1=(r//6,r//12) if it<5 else (r,r)
+        kd,ld=known[::4,::4],left[::4,::4]    # candidates scored at 1/4 size (shifts in steps of 4)
         for _ in range(60):
-            dy,dx=int(rng.integers(-ry0,ry1+1)),int(rng.integers(-rx,rx+1))
+            dy,dx=4*int(rng.integers(-ry0,ry1+1)//4),4*int(rng.integers(-rx,rx+1)//4)
             if abs(dx)<(xs.max()-xs.min())//2+2 and abs(dy)<(ys.max()-ys.min())//2+2: continue
-            cov=np.roll(known,(dy,dx),(0,1))&left
-            n=int(cov.sum())
-            if best is None or n>best[0]: best=(n,dy,dx,cov)
+            n=int((np.roll(kd,(dy//4,dx//4),(0,1))&ld).sum())*16
+            if best is None or n>best[0]: best=(n,dy,dx)
         if not best or best[0]<max(20,left.sum()*.01):
             if it<5: continue
             break
-        _,dy,dx,cov=best
+        _,dy,dx=best
+        cov=np.roll(known,(dy,dx),(0,1))&left
+        if not cov.any(): continue
         # Feathered patch: soft weight that also reaches into neighbouring patches
         # wherever this source is valid, so patch borders blend instead of cutting.
         avail=(np.roll(known,(dy,dx),(0,1))&hole).astype(np.float32)
-        w=cv2.GaussianBlur(cov.astype(np.float32),(0,0),s*2.5)*avail
+        w=gb(cov.astype(np.float32),s*2.5)*avail
         w=np.maximum(w,cov.astype(np.float32)*.5)
         det+=np.roll(detail,(dy,dx),(0,1))*w[...,None]; wsum+=w; left&=~cov
     det=det/np.maximum(wsum,1e-4)[...,None]
@@ -1163,6 +1165,16 @@ ASYM_MAX=1.15
 PITCH_MAX=6.
 
 
+def _fast_blur(x, sigma: float):
+    """Gaussian blur; wide ones run on a downscaled copy (same look, far faster)."""
+    import cv2
+    if sigma<=8:
+        return cv2.GaussianBlur(x,(0,0),sigma)
+    H,W=x.shape[:2]; f=sigma/4
+    y=cv2.GaussianBlur(cv2.resize(x,(max(1,int(W/f)),max(1,int(H/f))),interpolation=cv2.INTER_AREA),(0,0),4)
+    return cv2.resize(y,(W,H),interpolation=cv2.INTER_LINEAR)
+
+
 def _studio_skin(image: Image.Image, pts, strength: float = 1.0) -> Image.Image:
     """Landmark-guided studio cleanup: removes shine/sweat glare and evens mottling.
 
@@ -1195,7 +1207,7 @@ def _studio_skin(image: Image.Image, pts, strength: float = 1.0) -> Image.Image:
     lab=cv2.cvtColor(np.asarray(image.convert('RGB')),cv2.COLOR_RGB2LAB).astype(np.float32)
     L,A,B=lab[:,:,0],lab[:,:,1],lab[:,:,2]
     def masked_blur(ch,m,sigma):
-        return cv2.GaussianBlur(ch*m,(0,0),sigma)/np.maximum(cv2.GaussianBlur(m,(0,0),sigma),1e-3)
+        return _fast_blur(ch*m,sigma)/np.maximum(_fast_blur(m,sigma),1e-3)
     big=max(3.,w*.07)
     # Estimate the underlying skin tone with highlights excluded (two passes).
     weight=(inner>.5).astype(np.float32)
