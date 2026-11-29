@@ -51,6 +51,18 @@ PRESETS = {
     "1x1": Preset("1 × 1 in", 25.4, 25.4, "Generic square ID photo", .60, .08, (.50, .69), (.56, .69)),
     "40x60": Preset("40 × 60 mm", 40, 60, "Generic format: head ≈ 32–36 mm; verify country rules",
                     .57, .10, (.53, .61)),
+    # HM Passport Office: head 29–34 mm of 45 mm; plain light grey or cream background.
+    "uk": Preset("UK 35 × 45 mm", 35, 45, "UK passport: head 29–34 mm; plain light grey or cream background",
+                 .70, .08, (.644, .756), (.47, .70)),
+    # IRCC: 50 × 70 mm, chin to crown 31–36 mm; plain white or light background.
+    "canada": Preset("Canada 50 × 70 mm", 50, 70, "Canadian passport: head 31–36 mm; plain white or light background",
+                     .48, .09, (.443, .514)),
+    # Indian passport: 2 × 2 in (51 mm), head 25–35 mm; plain white background.
+    "india": Preset("India 2 × 2 in", 50.8, 50.8, "Indian passport: head 25–35 mm; plain white background",
+                    .60, .08, (.50, .69), (.56, .69)),
+    # China (MPS): 33 × 48 mm, head 28–33 mm, crown 3–5 mm below the top; white background.
+    "china": Preset("China 33 × 48 mm", 33, 48, "Chinese passport/visa: head 28–33 mm, 3–5 mm above head; white background",
+                    .64, .08, (.583, .688)),
 }
 
 
@@ -61,6 +73,10 @@ BALANCED = {
     "us-2x2": (.58, .10, (.50, .69), (.56, .69)),
     "1x1": (.58, .10, (.50, .69), (.56, .69)),
     "40x60": (.55, .10, (.533, .61), None),        # head ≈ 33 mm (32–36)
+    "uk": (.67, .09, (.644, .756), (.47, .70)),     # head ≈ 30 mm (29–34)
+    "canada": (.46, .10, (.443, .514), None),       # head ≈ 32 mm (31–36)
+    "india": (.58, .10, (.50, .69), (.56, .69)),
+    "china": (.61, .08, (.583, .688), None),        # head ≈ 29 mm (28–33)
 }
 
 
@@ -75,6 +91,10 @@ _STYLE=__import__('threading').local()
 
 
 def _preset_for_size(size: tuple[int, int]) -> Preset:
+    # Several presets share pixel sizes (UK/35x45, India/US); prefer the one being rendered.
+    key=getattr(_STYLE,'key',None)
+    if key in PRESETS and photo_pixels(PRESETS[key])==tuple(size):
+        return _styled_preset(key,getattr(_STYLE,'value','strict'))
     for key,preset in PRESETS.items():
         if photo_pixels(preset)==tuple(size):
             return _styled_preset(key,getattr(_STYLE,'value','strict'))
@@ -882,7 +902,7 @@ def _fill_body_to_frame(image: Image.Image, foreground: Image.Image, box, row0: 
             Image.fromarray(np.clip(fg,0,255).astype(np.uint8),'RGBA'))
 
 
-SIDE_EXTEND_MAX=.2    # added columns per side, as a fraction of the source width
+SIDE_EXTEND_MAX=.3    # added columns per side, as a fraction of the source width
 
 
 def _extend_sides(image: Image.Image, foreground: Image.Image, face, head_top: float,
@@ -1694,6 +1714,7 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
     if framing_style not in {"balanced", "strict"}:
         raise ValueError("Unknown framing style")
     _STYLE.value=framing_style
+    _STYLE.key=preset
     for name, val, lower, upper in (("brightness", brightness, .5, 1.5),
                                     ("contrast", contrast, .5, 1.5),
                                     ("sharpness", sharpness, .5, 2.0),

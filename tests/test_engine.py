@@ -425,3 +425,21 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):make_sheet(Image.new('RGB',(1800,1200)),margin_mm=5)
 
 if __name__=='__main__':unittest.main()
+
+
+class CountryPresetTests(unittest.TestCase):
+    def test_shared_pixel_sizes_use_the_rendered_preset(self):
+        import engine
+        engine._STYLE.value='strict'
+        for key in ('uk','35x45','india','us-2x2'):
+            engine._STYLE.key=key
+            got=engine._preset_for_size(engine.photo_pixels(engine.PRESETS[key]))
+            self.assertEqual(got.head_range,engine.PRESETS[key].head_range,key)
+        engine._STYLE.key=None
+
+    def test_country_presets_hold_official_head_sizes(self):
+        import engine
+        for key,(lo,hi) in {'uk':(29,34),'canada':(31,36),'india':(25,35),'china':(28,33)}.items():
+            for style in ('strict','balanced'):
+                p=engine._styled_preset(key,style)
+                self.assertTrue(lo<=p.head_fraction*p.height_mm<=hi,(key,style))
