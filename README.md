@@ -4,28 +4,25 @@ A local Next.js and FastAPI app for preparing portrait photos and exact-size pri
 
 ## Run locally
 
-Python 3.11+ (3.12 recommended) and Node.js 20+ are required.
-
-Backend:
+Python 3.11+ (3.12 recommended) and Node.js 20+ are required. From the project folder:
 
 ```bash
-cd backend
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn main:app --reload --port 8000
+./start.sh
 ```
 
-Frontend:
+The first run creates the Python environment and installs the web packages. Then open http://localhost:3000. Ctrl-C stops both servers.
 
-```bash
-cd frontend
-npm install
-cp .env.example .env.local
-npm run dev
-```
+To run the parts separately: `cd backend && .venv/bin/uvicorn main:app --port 8000`, and `npm --prefix frontend run dev`.
 
-Open the address printed by Next.js, usually http://localhost:3000 (or port 3001 when 3000 is occupied). Only local frontend origins on those ports are enabled.
+## Photos that need a retake
+
+These are reported as errors in Photo review and block export:
+
+- black-and-white photos (passport photos must be in colour);
+- eyes not visible, such as sunglasses or tinted lenses;
+- a face too dark to show its features (strong backlight).
+
+Small sources get a warning with their pixels per inch at print size (below 250 PPI prints soft) and the photo height that would print sharply. Enlarged crops get a mild sharpening pass.
 
 ## Identity-preserving defaults
 
@@ -103,7 +100,7 @@ All output is tagged at 600 DPI (set `PASSPORT_DPI` to change it; the test suite
 - Exact 2×2-inch photos: two copies side by side.
 - Standard 35×45 mm: four, six or eight copies in two rows.
 - Other existing presets: 1×1 inch and 40×60 mm, subject to their physical capacity.
-- Cutting gaps use up to 4 mm with at least 2 mm outer padding.
+- Cutting gaps use up to 4 mm with at least 2 mm outer padding. Thin grey corner marks in the gutters show where to cut, so white-background photos are easy to trim; they never touch a photo.
 - Individual PNG/JPG and sheet PNG/JPG, PDF and editable DOCX are supported.
 - Word places each photo as a separate page-relative floating picture, so it can be moved, cropped, replaced or deleted independently. Editing the picture size changes its physical passport dimensions.
 - PDF and DOCX page dimensions remain exactly 6×4 inches. Print at actual size / 100%.
