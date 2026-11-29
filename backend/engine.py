@@ -54,13 +54,13 @@ PRESETS = {
 }
 
 
-# Balanced studio framing (default): head ~57% with clear shoulders, like typical
-# professional studio passport photos. 'strict' uses the numeric rules above.
+# Balanced studio framing (default): official head size at the low end, leaving the most shoulders,
+# within ICAO/Schengen limits. 'strict' uses the numeric rules above.
 BALANCED = {
-    "35x45": (.575, .115, (.53, .80), (.50, .70)),
+    "35x45": (.72, .08, (.711, .80), (.47, .70)),   # head ≈ 32.4 mm (ICAO 32–36)
     "us-2x2": (.58, .10, (.50, .69), (.56, .69)),
     "1x1": (.58, .10, (.50, .69), (.56, .69)),
-    "40x60": (.50, .12, (.46, .61), None),
+    "40x60": (.55, .10, (.533, .61), None),        # head ≈ 33 mm (32–36)
 }
 
 
