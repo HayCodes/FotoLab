@@ -16,7 +16,7 @@ To run the parts separately: `cd backend && .venv/bin/uvicorn main:app --port 80
 
 ## Photos that need a retake
 
-These are reported as errors in Photo review and block export:
+These are reported as errors (in red) in Photo review:
 
 - black-and-white photos (passport photos must be in colour);
 - eyes not visible, such as sunglasses or tinted lenses;
