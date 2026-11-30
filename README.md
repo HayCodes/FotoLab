@@ -118,3 +118,17 @@ npm --prefix frontend run build
 ```
 
 Model-dependent tests use mocks for deterministic failure and identity-safety checks. Real authorized portrait checks are local verification only; personal photographs are not committed as test fixtures. Automated geometric/pixel checks do not prove biometric identity or official acceptance.
+
+## Deploying to Render
+
+`render.yaml` sets up two services:
+- **passport-studio-api** (private, Docker, Standard plan, ~2 GB RAM for the image models). The background-removal models are baked into the image at build time.
+- **passport-studio** (public website, Node, Starter plan). It forwards `/api/*` to the private API, so the API is never exposed to the internet and needs no CORS setup.
+
+Steps:
+1. Push this repository to GitHub (photos are excluded by `.gitignore`).
+2. In the Render dashboard choose **New → Blueprint**, pick the repository, and approve the two services.
+3. The first build takes about 10 minutes (Python packages and models). The site is then live at the `passport-studio` service's `onrender.com` address; add a custom domain under that service's settings.
+
+Photos are processed in memory and never written to disk; the API keeps a small in-memory cache of recent renders, cleared on restart.
+
