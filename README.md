@@ -119,16 +119,27 @@ npm --prefix frontend run build
 
 Model-dependent tests use mocks for deterministic failure and identity-safety checks. Real authorized portrait checks are local verification only; personal photographs are not committed as test fixtures. Automated geometric/pixel checks do not prove biometric identity or official acceptance.
 
-## Deploying to Render
+## Deploying to Google Cloud Run
 
-`render.yaml` sets up two services:
-- **passport-studio-api** (private, Docker, Standard plan, ~2 GB RAM for the image models). The background-removal models are baked into the image at build time.
-- **passport-studio** (public website, Node, Starter plan). It forwards `/api/*` to the private API, so the API is never exposed to the internet and needs no CORS setup.
+The root `Dockerfile` builds one container: the website (a static export of `frontend/`) and the photo API, served together on one port. The background-removal models are baked into the image, so cold starts don't download them.
 
-Steps:
-1. Push this repository to GitHub (photos are excluded by `.gitignore`).
-2. In the Render dashboard choose **New → Blueprint**, pick the repository, and approve the two services.
-3. The first build takes about 10 minutes (Python packages and models). The site is then live at the `passport-studio` service's `onrender.com` address; add a custom domain under that service's settings.
+One-time setup (in a terminal with the [gcloud CLI](https://cloud.google.com/sdk/docs/install) installed):
+
+```bash
+gcloud auth login
+gcloud projects create fotolab-app --name="FotoLab"   # or use an existing project
+gcloud config set project fotolab-app
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com
+```
+
+A billing account must be linked to the project (Cloud Run's free tier still requires one).
+
+Deploy (and re-deploy after each change), from the repository root:
+
+```bash
+gcloud run deploy fotolab --source . --region europe-west1 --memory 2Gi --cpu 2 --timeout 120 --concurrency 4 --max-instances 3 --min-instances 0 --allow-unauthenticated
+```
+
+The first build takes about 10 minutes. The command prints the site's URL. `--min-instances 0` scales to zero when idle (free when unused; the first photo after a quiet spell takes ~15–20 s). `--max-instances 3` caps the bill. To use your own domain, see Cloud Run → Manage custom domains.
 
 Photos are processed in memory and never written to disk; the API keeps a small in-memory cache of recent renders, cleared on restart.
-

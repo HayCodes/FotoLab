@@ -94,3 +94,11 @@ async def render(
         ]}) from exc
     finally:
         await photo.close()
+
+
+# The website (static export of frontend/) is served from the same origin when
+# present, as in the Cloud Run container. API routes above take precedence.
+_STATIC = __import__("os").environ.get("PASSPORT_STATIC_DIR", __import__("os").path.join(__import__("os").path.dirname(__file__), "static"))
+if __import__("os").path.isdir(_STATIC):
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory=_STATIC, html=True), name="site")

@@ -1,0 +1,11 @@
+**/node_modules
+**/.next
+**/.next-build
+**/out
+**/.venv
+**/__pycache__
+**/.env.local
+.git
+output
+tests
+*.md
