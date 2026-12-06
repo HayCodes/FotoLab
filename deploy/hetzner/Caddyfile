@@ -1,0 +1,11 @@
+{$API_DOMAIN} {
+	encode gzip
+	request_body {
+		max_size 16MB
+	}
+	reverse_proxy api:8080 {
+		transport http {
+			read_timeout 120s
+		}
+	}
+}

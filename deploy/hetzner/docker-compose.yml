@@ -1,0 +1,30 @@
+# Production backend on a Hetzner server: the API behind Caddy (automatic HTTPS).
+# Settings come from deploy/hetzner/.env (see .env.example).
+services:
+  api:
+    build: ../../backend
+    restart: unless-stopped
+    environment:
+      PORT: "8080"
+      PASSPORT_CORS_ORIGINS: ${CORS_ORIGINS}
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      API_DOMAIN: ${API_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
