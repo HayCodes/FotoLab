@@ -1,0 +1,5 @@
+.env.local
+.next
+.next-build
+node_modules
+out
