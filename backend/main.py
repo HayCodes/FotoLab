@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Annotated
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -11,14 +12,22 @@ from engine import (PRESETS, PhotoValidationError, cached_render_photo, image_by
                     make_sheet, pdf_bytes, word_bytes)
 
 app = FastAPI(title="Passport Studio API", version="1.0.0")
+# Browsers may call the API only from these sites. PASSPORT_CORS_ORIGINS adds
+# more (comma-separated, e.g. "https://fotolab.vercel.app"); "*" allows any.
+_extra = [o.strip().rstrip("/") for o in os.environ.get("PASSPORT_CORS_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000",
-                   "http://localhost:3001", "http://127.0.0.1:3001",
-                   *[o.strip() for o in __import__("os").environ.get("PASSPORT_CORS_ORIGINS", "").split(",") if o.strip()]],
+    allow_origins=["*"] if "*" in _extra else
+                  ["http://localhost:3000", "http://127.0.0.1:3000",
+                   "http://localhost:3001", "http://127.0.0.1:3001", *_extra],
     allow_methods=["GET", "POST"], allow_headers=["*"],
     expose_headers=["X-Shoulder-Status", "X-Photo-Warnings"],
 )
+
+@app.get("/")
+def root():
+    return {"service": "Passport Studio API", "docs": "/docs", "health": "/api/health"}
+
 
 @app.get("/api/health")
 def health():
@@ -95,10 +104,3 @@ async def render(
     finally:
         await photo.close()
 
-
-# The website (static export of frontend/) is served from the same origin when
-# present, as in the Cloud Run container. API routes above take precedence.
-_STATIC = __import__("os").environ.get("PASSPORT_STATIC_DIR", __import__("os").path.join(__import__("os").path.dirname(__file__), "static"))
-if __import__("os").path.isdir(_STATIC):
-    from fastapi.staticfiles import StaticFiles
-    app.mount("/", StaticFiles(directory=_STATIC, html=True), name="site")

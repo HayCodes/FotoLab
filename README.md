@@ -119,27 +119,43 @@ npm --prefix frontend run build
 
 Model-dependent tests use mocks for deterministic failure and identity-safety checks. Real authorized portrait checks are local verification only; personal photographs are not committed as test fixtures. Automated geometric/pixel checks do not prove biometric identity or official acceptance.
 
-## Deploying to Google Cloud Run
+## Deploying: backend and frontend separately
 
-The root `Dockerfile` builds one container: the website (a static export of `frontend/`) and the photo API, served together on one port. The background-removal models are baked into the image, so cold starts don't download them.
+The two halves are independent and are hosted separately:
 
-One-time setup (in a terminal with the [gcloud CLI](https://cloud.google.com/sdk/docs/install) installed):
+| Part | Folder | What it is | Host it on |
+|---|---|---|---|
+| **API** | `backend/` | FastAPI photo processing, Docker image | Any Docker host with ~2 GB RAM (Cloud Run, Hugging Face Spaces, Render, Fly, a VPS) |
+| **Website** | `frontend/` | Next.js app that calls the API | Vercel, Netlify, or any Node host |
 
-```bash
-gcloud auth login
-gcloud projects create fotolab-app --name="FotoLab"   # or use an existing project
-gcloud config set project fotolab-app
-gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com
-```
-
-A billing account must be linked to the project (Cloud Run's free tier still requires one).
-
-Deploy (and re-deploy after each change), from the repository root:
+### API (backend)
 
 ```bash
-gcloud run deploy fotolab --source . --region europe-west1 --memory 2Gi --cpu 2 --timeout 120 --concurrency 4 --max-instances 3 --min-instances 0 --allow-unauthenticated
+docker build -t fotolab-api backend
+docker run -p 8000:8080 -e PASSPORT_CORS_ORIGINS=https://your-site.example fotolab-api
 ```
 
-The first build takes about 10 minutes. The command prints the site's URL. `--min-instances 0` scales to zero when idle (free when unused; the first photo after a quiet spell takes ~15–20 s). `--max-instances 3` caps the bill. To use your own domain, see Cloud Run → Manage custom domains.
+Or `docker compose up --build` from the repository root. The container listens on `$PORT` (default 8080); the background-removal models are baked into the image.
+
+| Variable | Purpose |
+|---|---|
+| `PORT` | Port to listen on (default 8080; most hosts set it). |
+| `PASSPORT_CORS_ORIGINS` | Websites allowed to call the API from a browser, comma-separated, e.g. `https://fotolab.vercel.app`. `*` allows any site. Localhost ports 3000/3001 are always allowed. |
+
+Endpoints (interactive docs at `/docs`):
+
+- `GET /api/health` – `{"status":"ok"}`
+- `GET /api/presets` – photo sizes and their rules
+- `POST /api/render` – multipart form: `photo` (file) plus options such as `preset`, `background`, `bg_color`, `framing_style`, `export` (`png`, `jpg`, `sheet-png`, `sheet-jpg`, `pdf`, `docx`) and `copies`. Returns the file; review results are in the `X-Photo-Warnings` header (JSON). Photos needing a retake get `422` with the reasons.
+
+```bash
+curl -F photo=@me.jpg -F preset=uk -F export=png https://your-api.example/api/render -o photo.png
+```
+
+Hugging Face Spaces (free, no card): create a Docker Space, then `./deploy-hf.sh https://huggingface.co/spaces/<you>/<space>` publishes `backend/` to it.
+
+### Website (frontend)
+
+Set `NEXT_PUBLIC_API_URL` to the API's address (e.g. `https://your-api.example`) when building. On Vercel: import the repository, set **Root Directory** to `frontend`, and add `NEXT_PUBLIC_API_URL` under Environment Variables. Then add the website's address to the API's `PASSPORT_CORS_ORIGINS`.
 
 Photos are processed in memory and never written to disk; the API keeps a small in-memory cache of recent renders, cleared on restart.

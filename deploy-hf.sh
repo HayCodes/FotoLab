@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publish the current commit to a Hugging Face Docker Space.
+# Publish the API (backend/ at the current commit) to a Hugging Face Docker Space.
 #   ./deploy-hf.sh https://huggingface.co/spaces/<user>/<space>
 # The Space gets a one-commit snapshot (binary model left out; the Dockerfile
 # downloads it), replacing whatever the Space held before. GitHub is untouched.
@@ -8,21 +8,20 @@ SPACE=${1:?usage: ./deploy-hf.sh https://huggingface.co/spaces/<user>/<space>}
 cd "$(dirname "$0")"
 [ -z "$(git status --porcelain)" ] || { echo "Commit your changes first."; exit 1; }
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-git archive HEAD | tar -x -C "$TMP"
-rm -f "$TMP/backend/models/face_landmarker.task"
-mv "$TMP/README.md" "$TMP/PROJECT_README.md"
+git archive HEAD backend | tar -x -C "$TMP" --strip-components=1
+rm -f "$TMP/models/face_landmarker.task"
 cat > "$TMP/README.md" <<'MD'
 ---
-title: FotoLab
+title: FotoLab API
 emoji: 📸
 colorFrom: blue
 colorTo: indigo
 sdk: docker
 app_port: 8080
 pinned: false
-short_description: Passport and visa photos, sized and checked.
+short_description: Passport and visa photo API.
 ---
-Passport and visa photo maker. See PROJECT_README.md.
+Passport and visa photo API. Interactive docs at /docs.
 MD
 cd "$TMP"
 git init -q -b main

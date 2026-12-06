@@ -1,0 +1,11 @@
+# Run the API in Docker locally:  docker compose up --build
+# It listens on http://localhost:8000 (docs at /docs).
+services:
+  api:
+    build: ./backend
+    ports:
+      - "8000:8080"
+    environment:
+      # Sites allowed to call the API from a browser (comma-separated).
+      PASSPORT_CORS_ORIGINS: "http://localhost:3000"
+    restart: unless-stopped
