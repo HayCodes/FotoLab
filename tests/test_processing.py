@@ -15,6 +15,8 @@ from PIL import Image, ImageDraw
 from fastapi import HTTPException, UploadFile
 import engine as e
 import main
+import usage_log
+usage_log.ENABLED=False  # tests never write the real usage database
 
 FACE=(.3,.25,.4,.375)
 
@@ -293,6 +295,37 @@ class ProcessingSafetyTests(unittest.TestCase):
         self.assertEqual(blue.getpixel((0,0))[:3],(0,0,255))
         self.assertEqual(white.getpixel((0,0))[:3],(255,255,255))
         self.assertEqual(white.size,cutout.size)
+
+    def test_usage_log_records_settings_feedback_and_insights(self):
+        import tempfile, pathlib, insights
+        with tempfile.TemporaryDirectory() as tmp, patch.object(usage_log,'ENABLED',True), \
+                patch.object(usage_log,'DATA_DIR',pathlib.Path(tmp)), patch.object(usage_log,'DB_PATH',pathlib.Path(tmp)/'u.db'), \
+                patch.object(usage_log,'_conn',None), patch('engine._face_box',return_value=None):
+            upload_id=asyncio.run(main.upload(UploadFile(filename='p.png',file=BytesIO(raw_image()))))['upload_id']
+            asyncio.run(main.render(upload_id=upload_id,export='png',zoom=1.1))
+            main.feedback(main.Feedback(upload_id=upload_id,rating=-1,settings={'preset':'35x45'}))
+            events=usage_log.events()
+            self.assertEqual([ev['kind'] for ev in events],['preview','feedback'])
+            self.assertEqual(events[0]['settings']['zoom'],1.1)
+            self.assertNotIn(upload_id,json.dumps(events))  # only a one-way hash is stored
+            report=insights.analyse(events)
+            self.assertEqual(report['sessions'],1)
+            self.assertEqual(report['thumbs']['up_rate'],0)
+            usage_log._conn.close()
+        with self.assertRaises(main.HTTPException):main.feedback(main.Feedback(upload_id='x',rating=5))
+
+    def test_original_size_keeps_the_uploaded_frame(self):
+        raw=raw_image((640,480))
+        with patch('engine._face_box',return_value=FACE), patch('engine._eye_line_angle',return_value=None), \
+                patch('engine._remove_background',return_value=foreground((640,480))):
+            kept=e.render_photo(raw,preset='original')
+            cut=e.render_photo(raw,preset='original',background='transparent')
+        self.assertEqual(kept.size,(640,480))
+        self.assertEqual((cut.size,cut.mode),((640,480),'RGBA'))
+        async def sheet():
+            return await main.render(photo=UploadFile(filename='p.png',file=BytesIO(raw)),preset='original',export='pdf')
+        with self.assertRaises(main.HTTPException) as ctx:asyncio.run(sheet())
+        self.assertEqual(ctx.exception.status_code,400)
 
     def test_large_photos_are_processed_at_working_size(self):
         big=e.load_photo(raw_image((3000,4000),fmt='JPEG'))

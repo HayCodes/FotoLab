@@ -5,6 +5,8 @@ import type { ExportType } from "@/lib/types";
 
 type Props = {
   enabled: boolean;
+  /** Original size has no print layout, so only the single photo is offered. */
+  singleOnly: boolean;
   downloading: ExportType | null;
   onDownload: (format: ExportType) => void;
 };
@@ -33,7 +35,7 @@ const CARDS = [
   },
 ] as const;
 
-export function ExportSection({ enabled, downloading, onDownload }: Props) {
+export function ExportSection({ enabled, singleOnly, downloading, onDownload }: Props) {
   return (
     <section className="export-section">
       <div className="export-heading">
@@ -45,7 +47,7 @@ export function ExportSection({ enabled, downloading, onDownload }: Props) {
         </span>
       </div>
       <div className="exports">
-        {CARDS.map((card) => (
+        {(singleOnly ? CARDS.slice(0, 1) : CARDS).map((card) => (
           <div className="export-card" key={card.title}>
             <div className={`export-icon ${card.iconClass}`}>{card.icon}</div>
             <div className="export-copy">

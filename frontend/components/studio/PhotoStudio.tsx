@@ -6,6 +6,7 @@ import { usePhotoStudio } from "@/hooks/usePhotoStudio";
 import { EditorPanel, type EditorTab } from "./EditorPanel";
 import { ErrorBanner } from "./ErrorBanner";
 import { ExportSection } from "./ExportSection";
+import { FeedbackBar } from "./FeedbackBar";
 import { PhotoInput } from "./PhotoInput";
 import { PreviewPanel } from "./PreviewPanel";
 import { ReviewNotes } from "./ReviewNotes";
@@ -34,10 +35,13 @@ export function PhotoStudio({ title }: { title: React.ReactNode }) {
         />
         <EditorPanel studio={studio} tab={tab} onTab={setTab} />
       </div>
-      <ReviewNotes warnings={studio.warnings} />
+      {studio.ready && <FeedbackBar rating={studio.rating} onRate={studio.rate} />}
+      {/* Passport rule checks do not apply when the photo keeps its own size. */}
+      {!studio.keepsFrame && <ReviewNotes warnings={studio.warnings} />}
       <ErrorBanner message={studio.error} onDismiss={studio.dismissError} />
       <ExportSection
         enabled={studio.ready && !studio.error}
+        singleOnly={studio.keepsFrame}
         downloading={studio.downloading}
         onDownload={studio.download}
       />

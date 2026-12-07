@@ -34,6 +34,7 @@ export function EditorPanel({ studio, tab, onTab }: Props) {
           hasPhoto={!!studio.file}
           copies={studio.options.copies}
           preset={studio.options.preset}
+          keepsFrame={studio.keepsFrame}
         />
       )}
     </section>

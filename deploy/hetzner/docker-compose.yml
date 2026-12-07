@@ -7,6 +7,10 @@ services:
     environment:
       PORT: "8080"
       PASSPORT_CORS_ORIGINS: ${CORS_ORIGINS}
+      # Anonymous usage records (no photos); kept across redeploys.
+      PASSPORT_DATA_DIR: /data
+    volumes:
+      - usage_data:/data
     expose:
       - "8080"
 
@@ -26,5 +30,6 @@ services:
       - caddy_config:/config
 
 volumes:
+  usage_data:
   caddy_data:
   caddy_config:

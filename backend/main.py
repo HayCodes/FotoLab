@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import time
 from collections import OrderedDict
 from threading import Lock
 from time import monotonic
@@ -11,8 +12,11 @@ from typing import Annotated
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
-from engine import (PRESETS, PhotoValidationError, cached_render_photo, image_bytes,
+
+import usage_log
+from engine import (ORIGINAL_FRAME, PRESETS, PhotoValidationError, cached_render_photo, image_bytes,
                     load_photo, make_sheet, on_background, pdf_bytes, word_bytes)
 
 app = FastAPI(title="Passport Studio API", version="1.0.0")
@@ -117,6 +121,20 @@ def _cutout_options(options: dict) -> dict:
     return {**options, "background": "transparent", "bg_color": "#ffffff"}
 
 
+class Feedback(BaseModel):
+    upload_id: str
+    rating: int  # 1 = looks good, -1 = not right
+    settings: dict = {}
+
+
+@app.post("/api/feedback")
+def feedback(body: Feedback):
+    if body.rating not in (1, -1):
+        raise HTTPException(status_code=400, detail="rating must be 1 or -1")
+    usage_log.record("feedback", body.upload_id, body.settings, rating=body.rating)
+    return {"ok": True}
+
+
 def export_photo(photo, kind, copies, spacing_mm, margin_mm):
     if kind != "png":
         photo = on_background(photo, "#ffffff")  # only PNG keeps transparency
@@ -162,6 +180,8 @@ async def render(
     try:
         if export not in {"png", "jpg", "sheet-png", "sheet-jpg", "docx", "pdf"}:
             raise ValueError("Unknown export format")
+        if preset == ORIGINAL_FRAME and export not in {"png", "jpg"}:
+            raise ValueError("Print layouts need a photo size. Choose a size, or download the photo as PNG or JPG.")
         if upload_id:
             raw = _get_upload(upload_id)
         elif photo is not None:
@@ -178,6 +198,7 @@ async def render(
         # work nobody is waiting for.
         if request is not None and await request.is_disconnected():
             return Response(status_code=499)
+        started = time.monotonic()
         # Model work is reused across formats and runs off the async request loop.
         if background in {"solid", "transparent"}:
             image, report = await run_in_threadpool(cached_render_photo, raw, **_cutout_options(options))
@@ -186,6 +207,11 @@ async def render(
         else:
             image, report = await run_in_threadpool(cached_render_photo, raw, **options)
         data, media = await run_in_threadpool(export_photo, image, export, copies, spacing_mm, margin_mm)
+        # Previews are what people look at while adjusting; downloads are what they kept.
+        purpose = request.headers.get("X-Purpose") if request is not None else None
+        usage_log.record("download" if purpose == "download" else "preview",
+                         upload_id, options, export=export, report=report,
+                         ms=round((time.monotonic() - started) * 1000))
         if upload_id and background == "original" and export == "png" and background_tasks is not None and _first_preview(upload_id):
             background_tasks.add_task(run_in_threadpool, _prepare_background, raw, options)
         return Response(data, media_type=media, headers={
@@ -194,6 +220,7 @@ async def render(
             "X-Photo-Warnings": json.dumps(report.get("warnings", []), ensure_ascii=True, separators=(",", ":")),
         })
     except PhotoValidationError as exc:
+        usage_log.record("failed", upload_id, options, export=export, report={"warnings": exc.warnings})
         raise HTTPException(status_code=422, detail={"message": str(exc), "warnings": exc.warnings}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

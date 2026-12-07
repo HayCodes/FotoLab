@@ -6,7 +6,11 @@ export type Preset = {
   label: string;
   details: string;
   copyCounts: number[];
+  /** Keeps the uploaded photo's size and shape; only the background changes. */
+  keepsFrame?: boolean;
 };
+
+export const ORIGINAL_SIZE = "original";
 
 export const PRESETS: Preset[] = [
   { id: "35x45", name: "35 × 45 mm", label: "Standard passport", details: "827 × 1063 px", copyCounts: [4, 6, 8] },
@@ -17,6 +21,14 @@ export const PRESETS: Preset[] = [
   { id: "canada", name: "50 × 70 mm", label: "Canada passport", details: "1181 × 1654 px", copyCounts: [1, 2] },
   { id: "india", name: "2 × 2 inches", label: "India passport", details: "1200 × 1200 px", copyCounts: [2] },
   { id: "china", name: "33 × 48 mm", label: "China passport/visa", details: "780 × 1134 px", copyCounts: [1, 2, 3, 4, 5, 6, 7, 8] },
+  {
+    id: ORIGINAL_SIZE,
+    name: "as uploaded",
+    label: "Original size",
+    details: "Same size and shape as your photo; only the background changes",
+    copyCounts: [],
+    keepsFrame: true,
+  },
 ];
 
 export const findPreset = (id: string) => PRESETS.find((p) => p.id === id) ?? PRESETS[0];

@@ -1717,6 +1717,9 @@ def _check_capture(image: Image.Image, geometry, report: dict):
         _add_warning(report,'face_underexposed','The face is too dark to show its features clearly. Retake facing a window or light, with no bright light behind you.','error')
 
 
+ORIGINAL_FRAME='original'
+
+
 def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "original",
                  bg_color: str = "#ffffff", brightness: float = 1.0,
                  contrast: float = 1.0, sharpness: float = 1.0,
@@ -1725,8 +1728,13 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
                  diagnostics: dict | None = None, natural_retouch: bool = False,
                  straighten: bool = False, shoulder_balance: bool = False,
                  refine_framing: bool = False, framing_style: str = 'strict') -> Image.Image:
-    if preset not in PRESETS:
+    # ORIGINAL_FRAME keeps the uploaded photo's own size and shape: only the
+    # background (and optional skin finish) changes; no crop, tilt or body edits.
+    keep_frame=preset==ORIGINAL_FRAME
+    if preset not in PRESETS and not keep_frame:
         raise ValueError("Unknown size preset")
+    if keep_frame:
+        straighten=False;shoulder_balance=False;face_centered=True
     if background not in {"original", "solid", "transparent"}:
         raise ValueError("Unknown background mode")
     # A transparent cut-out is processed exactly like a replaced background;
@@ -1752,7 +1760,7 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
     report['warnings']=[]
     if background=='solid':_rgb(bg_color)
     image=load_photo(raw)
-    width,height=photo_pixels(PRESETS[preset])
+    width,height=image.size if keep_frame else photo_pixels(PRESETS[preset])
     if min(image.size)<128:
         _add_warning(report,'insufficient_resolution','Upload a higher-resolution portrait; this photo is too small for reliable processing.','error')
         raise PhotoValidationError('The photo resolution is too low.',report['warnings'])
@@ -1877,7 +1885,7 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
     if measured_head_top is not None and measured_head_top<image.height*.015:
         _add_warning(report,'hair_at_edge','Hair may already be clipped at the top of the source. Missing hair is not reconstructed.')
     crop_face=face; pad_x=0
-    if (background=='solid' and foreground is not None and face is not None and face_centered
+    if (not keep_frame and background=='solid' and foreground is not None and face is not None and face_centered
             and zoom==1 and offset_y==0 and head_top_hint is not None):
         source_h=image.height
         image,foreground,added=_extend_body(image,foreground,face,head_top_hint,(width,height))
@@ -1891,21 +1899,24 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
             crop_face=((crop_face[0]*source_w+pad_x)/image.width,crop_face[1],crop_face[2]*r,crop_face[3])
             added=True
             _add_warning(report,'body_extended','The photo ended too close to the shoulders for this size, so the clothing was continued downward. The head and face are unchanged; check the document authority’s editing rules.')
-    try:
-        box=_smart_crop_box(image,(width,height),crop_face if face_centered else None,zoom=zoom,offset_x=offset_x,offset_y=offset_y,head_top_hint=head_top_hint,allow_top_pad=background=='solid' and foreground is not None,head_span=((geometry['span'][0]+pad_x)/image.width,(geometry['span'][1]+pad_x)/image.width) if geometry else None)
-    except ValueError as exc:
-        _add_warning(report,'insufficient_framing',str(exc),'error')
-        raise PhotoValidationError(str(exc),report['warnings']) from exc
-    if (background=='solid' and foreground is not None and face is not None and face_centered
+    if keep_frame:
+        box=(0,0,image.width,image.height)
+    else:
+        try:
+            box=_smart_crop_box(image,(width,height),crop_face if face_centered else None,zoom=zoom,offset_x=offset_x,offset_y=offset_y,head_top_hint=head_top_hint,allow_top_pad=background=='solid' and foreground is not None,head_span=((geometry['span'][0]+pad_x)/image.width,(geometry['span'][1]+pad_x)/image.width) if geometry else None)
+        except ValueError as exc:
+            _add_warning(report,'insufficient_framing',str(exc),'error')
+            raise PhotoValidationError(str(exc),report['warnings']) from exc
+    if (not keep_frame and background=='solid' and foreground is not None and face is not None and face_centered
             and zoom==1 and offset_x==0 and offset_y==0):
         cf=crop_face
         row0=(cf[1]+CHIN_IN_FACE*cf[3]+BODY_CHIN_GAP*cf[3])*image.height
         image,foreground=_fill_body_to_frame(image,foreground,box,row0,cf)
-    if measured_head_top is not None:
+    if measured_head_top is not None and not keep_frame:
         actual_headroom=(measured_head_top-box[1])/max(1,box[3]-box[1])
         if actual_headroom>.18 or actual_headroom<.025:
             _add_warning(report,'headroom_review','Check the space above the hair. Hair-aware framing or the framing controls may improve this crop.')
-    if face is not None and face_centered:
+    if face is not None and face_centered and not keep_frame:
         spec=_styled_preset(preset,framing_style)
         framing=_framing_report(box,crop_face,head_top_hint,(image.width,image.height),spec)
         report['framing']=framing
@@ -1923,8 +1934,8 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
         strands=_strand_map(image,box,(width,height),float(geometry['face'][2])*load_width)
     # Print sharpness depends on how many source pixels the crop holds: under
     # ~250 per inch the enlargement shows. Say what size of photo would do.
-    spec_=PRESETS[preset]; up=height/max(1.,box[3]-box[1])
-    eff_dpi=(box[3]-box[1])/(spec_.height_mm/25.4)
+    spec_=PRESETS.get(preset); up=height/max(1.,box[3]-box[1])
+    eff_dpi=(box[3]-box[1])/(spec_.height_mm/25.4) if spec_ else float(DPI)
     report['source_dpi']=round(float(eff_dpi))
     if eff_dpi<LOW_DPI:
         need=int(ceil(image.height*LOW_DPI/eff_dpi/100)*100) if eff_dpi>0 else 0

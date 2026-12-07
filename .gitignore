@@ -57,3 +57,6 @@ credentials.*
 
 # Next.js alternate build dir
 .next-build/
+
+# Anonymous usage records (backend/usage_log.py)
+backend/data/

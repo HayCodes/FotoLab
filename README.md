@@ -159,3 +159,20 @@ Hugging Face Spaces (free, no card): create a Docker Space, then `./deploy-hf.sh
 Set `NEXT_PUBLIC_API_URL` to the API's address (e.g. `https://your-api.example`) when building. On Vercel: import the repository, set **Root Directory** to `frontend`, and add `NEXT_PUBLIC_API_URL` under Environment Variables. Then add the website's address to the API's `PASSPORT_CORS_ORIGINS`.
 
 Photos are processed in memory and never written to disk; the API keeps a small in-memory cache of recent renders, cleared on restart.
+
+## Usage insights
+
+The API keeps an anonymous record of each preview, download and thumbs up/down
+(`backend/usage_log.py`): the settings chosen, the engine's measurements and
+the warnings shown. It never stores photos, faces, IP addresses or file names.
+Records live in SQLite under `PASSPORT_DATA_DIR` (on Hetzner, the `usage_data`
+volume). Set `PASSPORT_USAGE_LOG=off` to disable.
+
+To see what the data suggests about the defaults:
+
+```bash
+ssh root@<server> 'cd /opt/fotolab/deploy/hetzner && docker compose exec api python insights.py'
+```
+
+Suggestions appear once a pattern has at least 20 sessions behind it. Nothing
+changes automatically: you decide which suggested defaults to ship.

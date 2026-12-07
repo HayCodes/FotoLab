@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isExpiredUpload, ProcessingError, renderPhoto, uploadPhoto } from "@/lib/api";
+import { isExpiredUpload, ProcessingError, renderPhoto, sendFeedback, uploadPhoto } from "@/lib/api";
 import { ACCEPTED_TYPES, findPreset, INITIAL_OPTIONS, MAX_UPLOAD_BYTES } from "@/lib/presets";
 import type { ExportType, Options, PhotoOptions, PhotoWarning, SetOption } from "@/lib/types";
 
@@ -157,8 +157,9 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
   // 3. Build the print sheet only while it is on screen and the photo is ready.
   const previewReady = !!uploadId && previewKey === photoKey;
   const wantedSheet = `${exportKey}|${copies}`;
+  const keepsFrame = !!findPreset(options.preset).keepsFrame;
   useEffect(() => {
-    if (!sheetVisible || !previewReady || sheetKey === wantedSheet) return;
+    if (keepsFrame || !sheetVisible || !previewReady || sheetKey === wantedSheet) return;
     const abort = new AbortController();
     setSheetBusy(true);
     withUpload(
@@ -173,7 +174,7 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
       .catch((e) => !abort.signal.aborted && !aborted(e) && setError(message(e, "Print layout failed")))
       .finally(() => !abort.signal.aborted && setSheetBusy(false));
     return () => abort.abort();
-  }, [sheetVisible, previewReady, sheetKey, wantedSheet, exportKey, copies, withUpload, setSheet]);
+  }, [keepsFrame, sheetVisible, previewReady, sheetKey, wantedSheet, exportKey, copies, withUpload, setSheet]);
 
   const download = useCallback(
     async (format: ExportType) => {
@@ -183,7 +184,7 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
       setError("");
       try {
         const { blob } = await withUpload(
-          (id) => renderPhoto(id, JSON.parse(exportKey), format, copies, abort.signal),
+          (id) => renderPhoto(id, JSON.parse(exportKey), format, copies, abort.signal, "download"),
           abort.signal,
         );
         const url = URL.createObjectURL(blob);
@@ -203,12 +204,24 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
     [previewReady, downloading, withUpload, exportKey, copies],
   );
 
+  // Thumbs up/down for the result currently shown; cleared when the result changes.
+  const [rated, setRated] = useState<{ key: string; rating: 1 | -1 } | null>(null);
+  const rating = rated?.key === exportKey ? rated.rating : null;
+  const rate = useCallback(
+    (value: 1 | -1) => {
+      if (!uploadId) return;
+      setRated({ key: exportKey, rating: value });
+      sendFeedback(uploadId, value, JSON.parse(exportKey)).catch(() => {});
+    },
+    [uploadId, exportKey],
+  );
+
   const set: SetOption = useCallback((key, value) => setOptions((p) => ({ ...p, [key]: value })), []);
 
   const setPreset = useCallback((id: string) => {
     setOptions((p) => {
       const counts = findPreset(id).copyCounts;
-      return { ...p, preset: id, copies: counts.includes(p.copies) ? p.copies : counts[0] };
+      return { ...p, preset: id, copies: counts.length && !counts.includes(p.copies) ? counts[0] : p.copies };
     });
   }, []);
 
@@ -239,9 +252,12 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
     error,
     busy: uploading || rendering,
     status: uploading ? "Uploading photo" : rendering ? "Updating preview" : "",
-    sheetBusy: sheetBusy || (sheetVisible && !!file && sheetKey !== wantedSheet),
+    sheetBusy: !keepsFrame && (sheetBusy || (sheetVisible && !!file && sheetKey !== wantedSheet)),
+    keepsFrame,
     ready: previewReady && !rendering,
     downloading,
+    rating,
+    rate,
     choose,
     reset,
     set,

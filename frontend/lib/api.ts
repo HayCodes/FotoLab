@@ -45,13 +45,20 @@ export async function renderPhoto(
   exportType: ExportType,
   copies?: number,
   signal?: AbortSignal,
+  purpose: "preview" | "download" = "preview",
 ): Promise<RenderResult> {
   const form = new FormData();
   form.append("upload_id", uploadId);
   for (const [key, value] of Object.entries(options)) form.append(key, String(value));
   form.append("export", exportType);
   if (copies !== undefined) form.append("copies", String(copies));
-  const r = await fetch(`${API}/api/render`, { method: "POST", body: form, signal });
+  const r = await fetch(`${API}/api/render`, {
+    method: "POST",
+    body: form,
+    signal,
+    // Lets the anonymous usage log tell adjustments apart from kept results.
+    headers: { "X-Purpose": purpose },
+  });
   if (!r.ok) throw await failure(r);
   let warnings: PhotoWarning[];
   try {
@@ -69,3 +76,12 @@ export async function renderPhoto(
 }
 
 export const isExpiredUpload = (e: unknown) => e instanceof ProcessingError && e.status === 410;
+
+/** Thumbs up/down on the current result; sends settings only, never the photo. */
+export async function sendFeedback(uploadId: string, rating: 1 | -1, settings: Partial<PhotoOptions>) {
+  await fetch(`${API}/api/feedback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ upload_id: uploadId, rating, settings }),
+  });
+}

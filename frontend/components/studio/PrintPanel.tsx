@@ -2,9 +2,24 @@
 
 import { FileText } from "lucide-react";
 
-type Props = { sheet: string; busy: boolean; hasPhoto: boolean; copies: number; preset: string };
+type Props = {
+  sheet: string;
+  busy: boolean;
+  hasPhoto: boolean;
+  copies: number;
+  preset: string;
+  keepsFrame: boolean;
+};
 
-export function PrintPanel({ sheet, busy, hasPhoto, copies, preset }: Props) {
+export function PrintPanel({ sheet, busy, hasPhoto, copies, preset, keepsFrame }: Props) {
+  if (keepsFrame)
+    return (
+      <div className="editor-inner">
+        <p className="field-help">
+          Print layouts need a photo size. Choose one under Photo setup, or download your photo as PNG or JPG.
+        </p>
+      </div>
+    );
   return (
     <div className="editor-inner">
       <div className="section-label">
