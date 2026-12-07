@@ -1,0 +1,243 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { isExpiredUpload, ProcessingError, renderPhoto, uploadPhoto } from "@/lib/api";
+import { ACCEPTED_TYPES, findPreset, INITIAL_OPTIONS, MAX_UPLOAD_BYTES } from "@/lib/presets";
+import type { ExportType, Options, PhotoOptions, PhotoWarning, SetOption } from "@/lib/types";
+
+/** An object URL that is revoked when it is replaced or the component unmounts. */
+function useObjectUrl() {
+  const [url, setUrl] = useState("");
+  const replace = useCallback((blob: Blob | null) => {
+    setUrl((old) => {
+      if (old) URL.revokeObjectURL(old);
+      return blob ? URL.createObjectURL(blob) : "";
+    });
+  }, []);
+  useEffect(() => () => replace(null), [replace]);
+  return [url, replace] as const;
+}
+
+const DOWNLOAD_NAMES: Record<ExportType, string> = {
+  png: "passport-studio.png",
+  jpg: "passport-studio.jpg",
+  "sheet-png": "passport-studio-4x6.png",
+  "sheet-jpg": "passport-studio-4x6.jpg",
+  docx: "passport-studio-4x6.docx",
+  pdf: "passport-studio-4x6.pdf",
+};
+
+const message = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
+const aborted = (e: unknown) => e instanceof DOMException && e.name === "AbortError";
+
+/**
+ * Owns the photo workflow: the photo is uploaded once, then each settings
+ * change sends only the settings. The print sheet is only built when shown,
+ * and changing the number of copies never reprocesses the photo.
+ */
+export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
+  const [file, setFile] = useState<File | null>(null);
+  const [uploadId, setUploadId] = useState("");
+  const [options, setOptions] = useState<Options>(INITIAL_OPTIONS);
+  const [original, setOriginal] = useObjectUrl();
+  const [preview, setPreview] = useObjectUrl();
+  const [sheet, setSheet] = useObjectUrl();
+  const [previewKey, setPreviewKey] = useState("");
+  const [sheetKey, setSheetKey] = useState("");
+  const [warnings, setWarnings] = useState<PhotoWarning[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [rendering, setRendering] = useState(false);
+  const [sheetBusy, setSheetBusy] = useState(false);
+  const [downloading, setDownloading] = useState<ExportType | null>(null);
+  const [error, setError] = useState("");
+
+  const { copies, ...photoOptions } = options;
+  // A string, so effects re-run only when a photo setting actually changes.
+  const photoKey = JSON.stringify(photoOptions);
+  const uploadRef = useRef({ file, uploadId });
+  uploadRef.current = { file, uploadId };
+
+  /** Runs a request; if the server has forgotten the upload, sends it again once. */
+  const withUpload = useCallback(async <T,>(run: (id: string) => Promise<T>, signal: AbortSignal) => {
+    try {
+      return await run(uploadRef.current.uploadId);
+    } catch (e) {
+      const current = uploadRef.current.file;
+      if (!isExpiredUpload(e) || !current) throw e;
+      const id = await uploadPhoto(current, signal);
+      uploadRef.current = { file: current, uploadId: id };
+      setUploadId(id);
+      return run(id);
+    }
+  }, []);
+
+  const choose = useCallback(
+    (f?: File) => {
+      if (!f) return;
+      if (!ACCEPTED_TYPES.includes(f.type)) return setError("Please select a JPG, PNG, or WebP image.");
+      if (f.size > MAX_UPLOAD_BYTES) return setError("File exceeds the 15 MB limit.");
+      setOriginal(f);
+      setPreview(null);
+      setSheet(null);
+      setPreviewKey("");
+      setSheetKey("");
+      setWarnings([]);
+      setError("");
+      setUploadId("");
+      setOptions(INITIAL_OPTIONS);
+      setFile(f);
+    },
+    [setOriginal, setPreview, setSheet],
+  );
+
+  const reset = useCallback(() => {
+    setFile(null);
+    setUploadId("");
+    setOriginal(null);
+    setPreview(null);
+    setSheet(null);
+    setPreviewKey("");
+    setSheetKey("");
+    setWarnings([]);
+    setError("");
+    setOptions(INITIAL_OPTIONS);
+  }, [setOriginal, setPreview, setSheet]);
+
+  // 1. Upload the photo once per file.
+  useEffect(() => {
+    if (!file) return;
+    const abort = new AbortController();
+    setUploading(true);
+    uploadPhoto(file, abort.signal)
+      .then(setUploadId)
+      .catch((e) => !aborted(e) && setError(message(e, "Upload failed")))
+      .finally(() => !abort.signal.aborted && setUploading(false));
+    return () => abort.abort();
+  }, [file]);
+
+  // 2. Process the photo whenever a photo setting changes (not the copy count).
+  useEffect(() => {
+    if (!uploadId) return;
+    const abort = new AbortController();
+    setRendering(true);
+    setError("");
+    const timer = setTimeout(async () => {
+      try {
+        const result = await withUpload(
+          (id) => renderPhoto(id, JSON.parse(photoKey) as PhotoOptions, "png", undefined, abort.signal),
+          abort.signal,
+        );
+        if (abort.signal.aborted) return;
+        setPreview(result.blob);
+        setWarnings(result.warnings);
+        setPreviewKey(photoKey);
+      } catch (e) {
+        if (abort.signal.aborted || aborted(e)) return;
+        setError(message(e, "Image preview failed"));
+        setWarnings(e instanceof ProcessingError ? e.warnings : []);
+      } finally {
+        if (!abort.signal.aborted) setRendering(false);
+      }
+    }, 300);
+    return () => {
+      clearTimeout(timer);
+      abort.abort();
+    };
+  }, [uploadId, photoKey, withUpload, setPreview]);
+
+  // 3. Build the print sheet only while it is on screen and the photo is ready.
+  const previewReady = !!uploadId && previewKey === photoKey;
+  const wantedSheet = `${photoKey}|${copies}`;
+  useEffect(() => {
+    if (!sheetVisible || !previewReady || sheetKey === wantedSheet) return;
+    const abort = new AbortController();
+    setSheetBusy(true);
+    withUpload(
+      (id) => renderPhoto(id, JSON.parse(photoKey) as PhotoOptions, "sheet-png", copies, abort.signal),
+      abort.signal,
+    )
+      .then((result) => {
+        if (abort.signal.aborted) return;
+        setSheet(result.blob);
+        setSheetKey(wantedSheet);
+      })
+      .catch((e) => !abort.signal.aborted && !aborted(e) && setError(message(e, "Print layout failed")))
+      .finally(() => !abort.signal.aborted && setSheetBusy(false));
+    return () => abort.abort();
+  }, [sheetVisible, previewReady, sheetKey, wantedSheet, photoKey, copies, withUpload, setSheet]);
+
+  const download = useCallback(
+    async (format: ExportType) => {
+      if (!previewReady || downloading) return;
+      const abort = new AbortController();
+      setDownloading(format);
+      setError("");
+      try {
+        const { blob } = await withUpload(
+          (id) => renderPhoto(id, JSON.parse(photoKey) as PhotoOptions, format, copies, abort.signal),
+          abort.signal,
+        );
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = DOWNLOAD_NAMES[format];
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (e) {
+        setError(message(e, "Download failed"));
+      } finally {
+        setDownloading(null);
+      }
+    },
+    [previewReady, downloading, withUpload, photoKey, copies],
+  );
+
+  const set: SetOption = useCallback((key, value) => setOptions((p) => ({ ...p, [key]: value })), []);
+
+  const setPreset = useCallback((id: string) => {
+    setOptions((p) => {
+      const counts = findPreset(id).copyCounts;
+      return { ...p, preset: id, copies: counts.includes(p.copies) ? p.copies : counts[0] };
+    });
+  }, []);
+
+  const resetFraming = useCallback(
+    () =>
+      setOptions((p) => ({
+        ...p,
+        zoom: 1,
+        offset_x: 0,
+        offset_y: 0,
+        straighten: true,
+        shoulder_balance: true,
+        refine_framing: false,
+      })),
+    [],
+  );
+
+  return {
+    file,
+    options,
+    original,
+    preview,
+    sheet: sheetKey === wantedSheet ? sheet : "",
+    warnings,
+    error,
+    busy: uploading || rendering,
+    status: uploading ? "Uploading photo" : rendering ? "Updating preview" : "",
+    sheetBusy: sheetBusy || (sheetVisible && !!file && sheetKey !== wantedSheet),
+    ready: previewReady && !rendering,
+    downloading,
+    choose,
+    reset,
+    set,
+    setPreset,
+    resetFraming,
+    download,
+    dismissError: () => setError(""),
+  };
+}
+
+export type PhotoStudio = ReturnType<typeof usePhotoStudio>;

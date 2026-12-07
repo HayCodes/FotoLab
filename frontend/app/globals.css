@@ -11,3 +11,4 @@
 .pose-note{font-size:11px;line-height:1.7;color:#50627f;background:#f0f4fb;border-radius:8px;padding:10px 12px;margin:12px 0 20px}
 
 .review-notes{margin-top:18px;padding:17px 22px;border:1px solid #e8d6a0;border-radius:12px;background:#fffaf0;color:#69562d}.review-notes h2{font-size:14px;margin:0 0 10px}.review-notes ul{padding-left:18px;line-height:1.7;font-size:12px}.review-notes p{font-size:11px;color:#7a7059}.review-notes .error{display:list-item;margin:0;padding:0;border:0;background:none}.framing-options{margin:20px 0}.framing-options summary{cursor:pointer;font-size:12px;font-weight:700;color:#426cf6}.framing-options .slider-field{margin-top:18px}
+label.primary-btn,label.preview-button{cursor:pointer}label.primary-btn{width:max-content}.preview-button{border:1px solid #dbe3ef;border-radius:8px;background:white;color:#50627d;font-size:11px;padding:10px 12px}

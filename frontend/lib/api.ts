@@ -1,0 +1,71 @@
+import type { ExportType, PhotoOptions, PhotoWarning } from "./types";
+
+const API =
+  process.env.NEXT_PUBLIC_API_URL ??
+  (process.env.NODE_ENV === "production" ? "" : "http://localhost:8000");
+
+export class ProcessingError extends Error {
+  constructor(
+    message: string,
+    public warnings: PhotoWarning[] = [],
+    public status = 0,
+  ) {
+    super(message);
+  }
+}
+
+async function failure(r: Response): Promise<ProcessingError> {
+  let message = "Processing failed";
+  let warnings: PhotoWarning[] = [];
+  try {
+    const { detail } = await r.json();
+    if (typeof detail === "string") message = detail;
+    else if (detail) {
+      message = detail.message || message;
+      warnings = Array.isArray(detail.warnings) ? detail.warnings : [];
+    }
+  } catch {}
+  return new ProcessingError(message, warnings, r.status);
+}
+
+/** Sends the photo once; later requests refer to it by id. */
+export async function uploadPhoto(file: File, signal?: AbortSignal): Promise<string> {
+  const form = new FormData();
+  form.append("photo", file);
+  const r = await fetch(`${API}/api/upload`, { method: "POST", body: form, signal });
+  if (!r.ok) throw await failure(r);
+  return (await r.json()).upload_id;
+}
+
+export type RenderResult = { blob: Blob; warnings: PhotoWarning[] };
+
+export async function renderPhoto(
+  uploadId: string,
+  options: PhotoOptions,
+  exportType: ExportType,
+  copies?: number,
+  signal?: AbortSignal,
+): Promise<RenderResult> {
+  const form = new FormData();
+  form.append("upload_id", uploadId);
+  for (const [key, value] of Object.entries(options)) form.append(key, String(value));
+  form.append("export", exportType);
+  if (copies !== undefined) form.append("copies", String(copies));
+  const r = await fetch(`${API}/api/render`, { method: "POST", body: form, signal });
+  if (!r.ok) throw await failure(r);
+  let warnings: PhotoWarning[];
+  try {
+    warnings = JSON.parse(r.headers.get("X-Photo-Warnings") || "[]");
+  } catch {
+    warnings = [
+      {
+        code: "review_unavailable",
+        severity: "warning",
+        message: "Photo review information could not be read. Check the result manually.",
+      },
+    ];
+  }
+  return { blob: await r.blob(), warnings };
+}
+
+export const isExpiredUpload = (e: unknown) => e instanceof ProcessingError && e.status === 410;

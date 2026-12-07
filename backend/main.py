@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+from collections import OrderedDict
+from threading import Lock
+from time import monotonic
 from typing import Annotated
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 from engine import (PRESETS, PhotoValidationError, cached_render_photo, image_bytes,
-                    make_sheet, pdf_bytes, word_bytes)
+                    load_photo, make_sheet, pdf_bytes, word_bytes)
 
 app = FastAPI(title="Passport Studio API", version="1.0.0")
 # Browsers may call the API only from these sites. PASSPORT_CORS_ORIGINS adds
@@ -38,6 +42,76 @@ def presets():
     return {slug: vars(p) for slug, p in PRESETS.items()}
 
 
+# Uploaded photos are kept briefly so each settings change sends only the
+# settings, not the whole photo again.
+_UPLOAD_TTL = 30 * 60
+_UPLOAD_LIMIT = 64 * 1024 * 1024
+_UPLOADS: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
+_UPLOADS_LOCK = Lock()
+
+
+def _store_upload(raw: bytes) -> str:
+    upload_id = secrets.token_urlsafe(16)
+    with _UPLOADS_LOCK:
+        now = monotonic()
+        for key in [k for k, (t, _) in _UPLOADS.items() if t <= now]:
+            del _UPLOADS[key]
+        _UPLOADS[upload_id] = (now + _UPLOAD_TTL, raw)
+        while sum(len(v) for _, v in _UPLOADS.values()) > _UPLOAD_LIMIT:
+            _UPLOADS.popitem(last=False)
+    return upload_id
+
+
+def _get_upload(upload_id: str) -> bytes:
+    with _UPLOADS_LOCK:
+        entry = _UPLOADS.get(upload_id)
+        if entry is None or entry[0] <= monotonic():
+            _UPLOADS.pop(upload_id, None)
+            raise HTTPException(status_code=410, detail="The uploaded photo has expired. Upload it again.")
+        _UPLOADS[upload_id] = (monotonic() + _UPLOAD_TTL, entry[1])
+        _UPLOADS.move_to_end(upload_id)
+        return entry[1]
+
+
+async def _read_photo(photo: UploadFile) -> bytes:
+    raw = await photo.read(15 * 1024 * 1024 + 1)
+    await photo.close()
+    if len(raw) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File exceeds the 15 MB limit.")
+    return raw
+
+
+@app.post("/api/upload")
+async def upload(photo: Annotated[UploadFile, File()]):
+    raw = await _read_photo(photo)
+    try:
+        await run_in_threadpool(load_photo, raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"upload_id": _store_upload(raw)}
+
+
+_PREPARED: set[str] = set()
+
+
+def _first_preview(upload_id: str) -> bool:
+    with _UPLOADS_LOCK:
+        if upload_id in _PREPARED:
+            return False
+        _PREPARED.intersection_update(_UPLOADS)
+        _PREPARED.add(upload_id)
+        return True
+
+
+def _prepare_background(raw: bytes, options: dict) -> None:
+    # Cutting out the person is the slowest step, so it is done ahead of time
+    # while the user looks at the first preview.
+    try:
+        cached_render_photo(raw, **{**options, "background": "solid", "bg_color": "#ffffff"})
+    except Exception:
+        pass
+
+
 def export_photo(photo, kind, copies, spacing_mm, margin_mm):
     if kind in {"png", "jpg"}:
         return image_bytes(photo, kind), "image/png" if kind == "png" else "image/jpeg"
@@ -54,7 +128,8 @@ def export_photo(photo, kind, copies, spacing_mm, margin_mm):
 
 @app.post("/api/render")
 async def render(
-    photo: Annotated[UploadFile, File()],
+    photo: Annotated[UploadFile | None, File()] = None,
+    upload_id: Annotated[str | None, Form()] = None,
     preset: Annotated[str, Form()] = "35x45",
     background: Annotated[str, Form()] = "original",
     bg_color: Annotated[str, Form()] = "#ffffff",
@@ -74,20 +149,33 @@ async def render(
     copies: Annotated[int | None, Form()] = None,
     margin_mm: Annotated[float, Form()] = 0,
     spacing_mm: Annotated[float, Form()] = 0,
+    request: Request = None,
+    background_tasks: BackgroundTasks = None,
 ):
     try:
         if export not in {"png", "jpg", "sheet-png", "sheet-jpg", "docx", "pdf"}:
             raise ValueError("Unknown export format")
-        raw = await photo.read(15 * 1024 * 1024 + 1)
+        if upload_id:
+            raw = _get_upload(upload_id)
+        elif photo is not None:
+            raw = await _read_photo(photo)
+        else:
+            raise ValueError("Send a photo or an upload_id")
         options = dict(preset=preset, background=background, bg_color=bg_color,
                        brightness=brightness, contrast=contrast, sharpness=sharpness,
                        zoom=zoom, offset_x=offset_x, offset_y=offset_y,
                        face_centered=face_centered, natural_retouch=natural_retouch, framing_style=framing_style,
                        straighten=straighten, shoulder_balance=shoulder_balance,
                        refine_framing=refine_framing)
+        # A settings change in the browser cancels the previous request; skip
+        # work nobody is waiting for.
+        if request is not None and await request.is_disconnected():
+            return Response(status_code=499)
         # Model work is reused across formats and runs off the async request loop.
         image, report = await run_in_threadpool(cached_render_photo, raw, **options)
         data, media = await run_in_threadpool(export_photo, image, export, copies, spacing_mm, margin_mm)
+        if upload_id and background == "original" and export == "png" and background_tasks is not None and _first_preview(upload_id):
+            background_tasks.add_task(run_in_threadpool, _prepare_background, raw, options)
         return Response(data, media_type=media, headers={
             "Cache-Control": "no-store",
             "X-Shoulder-Status": report.get("shoulders", "not-adjusted"),
@@ -102,5 +190,6 @@ async def render(
             {"code": "processing_unavailable", "severity": "error", "message": str(exc)}
         ]}) from exc
     finally:
-        await photo.close()
+        if photo is not None:
+            await photo.close()
 
