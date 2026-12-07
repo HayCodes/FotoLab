@@ -22,6 +22,12 @@ export function BackgroundField({ options, set }: { options: Options; set: SetOp
           >
             Replace
           </button>
+          <button
+            className={options.background === "transparent" ? "active" : ""}
+            onClick={() => set("background", "transparent")}
+          >
+            Remove
+          </button>
         </div>
       </div>
       {options.background === "solid" && (
@@ -40,31 +46,21 @@ export function BackgroundField({ options, set }: { options: Options; set: SetOp
                 {options.bg_color === color && <Check size={15} color={color === "#ffffff" ? "#111" : "#222"} />}
               </button>
             ))}
-            <ColorInput value={options.bg_color} onCommit={(c) => set("bg_color", c)} />
+            {/* Colours are drawn in the browser, so dragging the picker costs nothing. */}
+            <input
+              aria-label="Custom background color"
+              type="color"
+              value={options.bg_color}
+              onChange={(e) => set("bg_color", e.target.value)}
+            />
           </div>
         </div>
       )}
+      {options.background === "transparent" && (
+        <p className="field-help">
+          Transparent PNG download. Print sheets, JPG, Word and PDF use a white background.
+        </p>
+      )}
     </>
-  );
-}
-
-/**
- * The native colour picker fires on every drag step; only the colour the user
- * settles on is sent for processing.
- */
-function ColorInput({ value, onCommit }: { value: string; onCommit: (color: string) => void }) {
-  return (
-    <input
-      key={value}
-      aria-label="Custom background color"
-      type="color"
-      defaultValue={value}
-      onBlur={(e) => e.target.value !== value && onCommit(e.target.value)}
-      onChange={(e) => {
-        const input = e.target;
-        clearTimeout(Number(input.dataset.timer));
-        input.dataset.timer = String(window.setTimeout(() => onCommit(input.value), 600));
-      }}
-    />
   );
 }

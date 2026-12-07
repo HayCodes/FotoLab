@@ -41,7 +41,7 @@ export type RenderResult = { blob: Blob; warnings: PhotoWarning[] };
 
 export async function renderPhoto(
   uploadId: string,
-  options: PhotoOptions,
+  options: Partial<PhotoOptions>,
   exportType: ExportType,
   copies?: number,
   signal?: AbortSignal,

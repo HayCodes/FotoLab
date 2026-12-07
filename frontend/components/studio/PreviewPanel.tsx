@@ -8,14 +8,16 @@ type Props = {
   file: File | null;
   original: string;
   preview: string;
+  backdrop: string;
   status: string;
   onChoose: (file?: File) => void;
 };
 
-export function PreviewPanel({ file, original, preview, status, onChoose }: Props) {
+export function PreviewPanel({ file, original, preview, backdrop, status, onChoose }: Props) {
   const [dragging, setDragging] = useState(false);
   const [showOriginal, setShowOriginal] = useState(false);
   const src = showOriginal ? original : preview || original;
+  const behind = showOriginal || !preview ? undefined : backdrop;
   const hold = (on: boolean) => () => setShowOriginal(on);
 
   return (
@@ -40,7 +42,12 @@ export function PreviewPanel({ file, original, preview, status, onChoose }: Prop
           <div className="image-area">
             <div className="photo-frame">
               {/* eslint-disable-next-line @next/next/no-img-element -- local blob URL */}
-              <img src={src} alt="Passport photo preview" />
+              <img
+                src={src}
+                alt="Passport photo preview"
+                className={behind === "transparent" ? "see-through" : undefined}
+                style={behind && behind !== "transparent" ? { background: behind } : undefined}
+              />
             </div>
             {status && (
               <span className="processing">

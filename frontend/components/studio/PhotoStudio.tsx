@@ -28,6 +28,7 @@ export function PhotoStudio({ title }: { title: React.ReactNode }) {
           file={studio.file}
           original={studio.original}
           preview={studio.preview}
+          backdrop={studio.backdrop}
           status={studio.status}
           onChoose={studio.choose}
         />

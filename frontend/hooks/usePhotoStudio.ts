@@ -51,9 +51,18 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
   const [downloading, setDownloading] = useState<ExportType | null>(null);
   const [error, setError] = useState("");
 
-  const { copies, ...photoOptions } = options;
-  // A string, so effects re-run only when a photo setting actually changes.
-  const photoKey = JSON.stringify(photoOptions);
+  const { copies, ...exportOptions } = options;
+  // What the preview needs from the server. A replaced background is fetched
+  // as a transparent cut-out and the colour is drawn behind it in the browser,
+  // so picking a colour sends no request at all.
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const { bg_color, ...previewOptions } = {
+    ...exportOptions,
+    background: exportOptions.background === "original" ? "original" : "transparent",
+  } as PhotoOptions;
+  // Strings, so effects re-run only when a relevant setting actually changes.
+  const photoKey = JSON.stringify(previewOptions);
+  const exportKey = JSON.stringify(exportOptions);
   const uploadRef = useRef({ file, uploadId });
   uploadRef.current = { file, uploadId };
 
@@ -124,7 +133,7 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
     const timer = setTimeout(async () => {
       try {
         const result = await withUpload(
-          (id) => renderPhoto(id, JSON.parse(photoKey) as PhotoOptions, "png", undefined, abort.signal),
+          (id) => renderPhoto(id, JSON.parse(photoKey), "png", undefined, abort.signal),
           abort.signal,
         );
         if (abort.signal.aborted) return;
@@ -147,13 +156,13 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
 
   // 3. Build the print sheet only while it is on screen and the photo is ready.
   const previewReady = !!uploadId && previewKey === photoKey;
-  const wantedSheet = `${photoKey}|${copies}`;
+  const wantedSheet = `${exportKey}|${copies}`;
   useEffect(() => {
     if (!sheetVisible || !previewReady || sheetKey === wantedSheet) return;
     const abort = new AbortController();
     setSheetBusy(true);
     withUpload(
-      (id) => renderPhoto(id, JSON.parse(photoKey) as PhotoOptions, "sheet-png", copies, abort.signal),
+      (id) => renderPhoto(id, JSON.parse(exportKey), "sheet-png", copies, abort.signal),
       abort.signal,
     )
       .then((result) => {
@@ -164,7 +173,7 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
       .catch((e) => !abort.signal.aborted && !aborted(e) && setError(message(e, "Print layout failed")))
       .finally(() => !abort.signal.aborted && setSheetBusy(false));
     return () => abort.abort();
-  }, [sheetVisible, previewReady, sheetKey, wantedSheet, photoKey, copies, withUpload, setSheet]);
+  }, [sheetVisible, previewReady, sheetKey, wantedSheet, exportKey, copies, withUpload, setSheet]);
 
   const download = useCallback(
     async (format: ExportType) => {
@@ -174,7 +183,7 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
       setError("");
       try {
         const { blob } = await withUpload(
-          (id) => renderPhoto(id, JSON.parse(photoKey) as PhotoOptions, format, copies, abort.signal),
+          (id) => renderPhoto(id, JSON.parse(exportKey), format, copies, abort.signal),
           abort.signal,
         );
         const url = URL.createObjectURL(blob);
@@ -191,7 +200,7 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
         setDownloading(null);
       }
     },
-    [previewReady, downloading, withUpload, photoKey, copies],
+    [previewReady, downloading, withUpload, exportKey, copies],
   );
 
   const set: SetOption = useCallback((key, value) => setOptions((p) => ({ ...p, [key]: value })), []);
@@ -222,6 +231,9 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
     options,
     original,
     preview,
+    // Drawn behind the transparent cut-out in the preview.
+    backdrop:
+      options.background === "solid" ? options.bg_color : options.background === "transparent" ? "transparent" : "",
     sheet: sheetKey === wantedSheet ? sheet : "",
     warnings,
     error,

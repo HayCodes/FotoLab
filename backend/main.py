@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 from engine import (PRESETS, PhotoValidationError, cached_render_photo, image_bytes,
-                    load_photo, make_sheet, pdf_bytes, word_bytes)
+                    load_photo, make_sheet, on_background, pdf_bytes, word_bytes)
 
 app = FastAPI(title="Passport Studio API", version="1.0.0")
 # Browsers may call the API only from these sites. PASSPORT_CORS_ORIGINS adds
@@ -107,12 +107,19 @@ def _prepare_background(raw: bytes, options: dict) -> None:
     # Cutting out the person is the slowest step, so it is done ahead of time
     # while the user looks at the first preview.
     try:
-        cached_render_photo(raw, **{**options, "background": "solid", "bg_color": "#ffffff"})
+        cached_render_photo(raw, **_cutout_options(options))
     except Exception:
         pass
 
 
+def _cutout_options(options: dict) -> dict:
+    # Every background colour shares one cut-out; the colour goes on afterwards.
+    return {**options, "background": "transparent", "bg_color": "#ffffff"}
+
+
 def export_photo(photo, kind, copies, spacing_mm, margin_mm):
+    if kind != "png":
+        photo = on_background(photo, "#ffffff")  # only PNG keeps transparency
     if kind in {"png", "jpg"}:
         return image_bytes(photo, kind), "image/png" if kind == "png" else "image/jpeg"
     if kind == "docx":
@@ -172,7 +179,12 @@ async def render(
         if request is not None and await request.is_disconnected():
             return Response(status_code=499)
         # Model work is reused across formats and runs off the async request loop.
-        image, report = await run_in_threadpool(cached_render_photo, raw, **options)
+        if background in {"solid", "transparent"}:
+            image, report = await run_in_threadpool(cached_render_photo, raw, **_cutout_options(options))
+            if background == "solid":
+                image = await run_in_threadpool(on_background, image, bg_color)
+        else:
+            image, report = await run_in_threadpool(cached_render_photo, raw, **options)
         data, media = await run_in_threadpool(export_photo, image, export, copies, spacing_mm, margin_mm)
         if upload_id and background == "original" and export == "png" and background_tasks is not None and _first_preview(upload_id):
             background_tasks.add_task(run_in_threadpool, _prepare_background, raw, options)

@@ -277,6 +277,34 @@ class ProcessingSafetyTests(unittest.TestCase):
         x,y=positions[0]
         self.assertTrue(np.array_equal(np.asarray(sheet_image.crop((x,y,x+413,y+531))),np.asarray(photo)))
 
+    def test_background_colours_share_one_cutout(self):
+        raw=raw_image()
+        mask=foreground()
+        async def request(**form):
+            upload=UploadFile(filename='portrait.png',file=BytesIO(raw))
+            return await main.render(photo=upload,export='png',natural_retouch=False,shoulder_balance=False,**form)
+        with patch('engine.render_photo',wraps=e.render_photo) as render, patch('engine._face_box',return_value=FACE), \
+                patch('engine._eye_line_angle',return_value=None), patch('engine._remove_background',return_value=mask):
+            cutout=Image.open(BytesIO(asyncio.run(request(background='transparent')).body))
+            white=Image.open(BytesIO(asyncio.run(request(background='solid',bg_color='#ffffff')).body))
+            blue=Image.open(BytesIO(asyncio.run(request(background='solid',bg_color='#0000ff')).body))
+            self.assertEqual(render.call_count,1)
+        self.assertEqual(cutout.mode,'RGBA')
+        self.assertEqual(blue.getpixel((0,0))[:3],(0,0,255))
+        self.assertEqual(white.getpixel((0,0))[:3],(255,255,255))
+        self.assertEqual(white.size,cutout.size)
+
+    def test_large_photos_are_processed_at_working_size(self):
+        big=e.load_photo(raw_image((3000,4000),fmt='JPEG'))
+        self.assertEqual(max(big.size),e.WORK_MAX_SIDE)
+        self.assertEqual(e.load_photo(raw_image()).size,(600,800))
+
+    def test_low_resolution_photo_without_landmarks_renders(self):
+        small=Image.new('RGB',(300,400),'#8aa');ImageDraw.Draw(small).ellipse((90,90,210,240),fill='#e0b090')
+        raw=BytesIO();small.save(raw,'JPEG')
+        with patch('engine._landmark_geometry',return_value=None):
+            e.render_photo(raw.getvalue())
+
     def test_face_proposals_merge_duplicates_and_warn_on_small_patterns(self):
         boxes=np.array(((50,60,200,200),(54,64,196,196),(410,500,40,40)))
         with patch('cv2.CascadeClassifier') as cascade,patch('engine._eye_line_angle',return_value=None):

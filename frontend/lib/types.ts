@@ -3,7 +3,8 @@ export type ExportType = "png" | "jpg" | "sheet-png" | "sheet-jpg" | "docx" | "p
 /** Settings that change the processed photograph itself. */
 export type PhotoOptions = {
   preset: string;
-  background: "original" | "solid";
+  /** "transparent" removes the background; "solid" puts bg_color behind the person. */
+  background: "original" | "solid" | "transparent";
   bg_color: string;
   natural_retouch: boolean;
   framing_style: "balanced" | "strict";

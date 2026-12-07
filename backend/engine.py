@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from io import BytesIO
-from math import floor
+from math import ceil, floor
 from collections import OrderedDict
 from copy import deepcopy
 from hashlib import sha256
@@ -27,6 +27,10 @@ DPI = int(os.environ.get('PASSPORT_DPI', '600'))
 PAPER_W, PAPER_H = 6*DPI, 4*DPI  # landscape 6 x 4 in
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 MAX_IMAGE_PIXELS = 30_000_000
+# Photos are processed at most this many pixels on the long side. The largest
+# print (Canada, 1654 px tall) still gets more source pixels than it needs, and
+# memory use stays within a small server (a 12 MP phone photo shrinks to ~5 MP).
+WORK_MAX_SIDE = int(os.environ.get('PASSPORT_MAX_SIDE', '2600'))
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 @dataclass(frozen=True)
@@ -120,7 +124,10 @@ def load_photo(raw: bytes) -> Image.Image:
         if im.width*im.height>MAX_IMAGE_PIXELS:
             raise ValueError("Image exceeds the 30 megapixel processing limit")
         im.load()
-        return ImageOps.exif_transpose(im).convert("RGB")
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        if max(im.size) > WORK_MAX_SIDE:
+            im.thumbnail((WORK_MAX_SIDE, WORK_MAX_SIDE), Image.Resampling.LANCZOS)
+        return im
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise ValueError("Invalid or oversized image") from exc
 
@@ -320,8 +327,14 @@ SEGMENTATION_MODELS=tuple(m.strip() for m in os.environ.get(
 
 @lru_cache(maxsize=4)
 def _background_session(model: str = 'u2netp'):
+    import onnxruntime as ort
     from rembg import new_session
-    return new_session(model)
+    # ONNX Runtime's memory pool keeps a large block reserved after each run;
+    # without it the cut-out peaks about 260 MB lower.
+    options=ort.SessionOptions()
+    options.enable_cpu_mem_arena=False
+    options.enable_mem_pattern=False
+    return new_session(model,sess_opts=options)
 
 
 def _refine_alpha(image: Image.Image, alpha: Image.Image, hair_limit: float | None = None) -> Image.Image:
@@ -1636,6 +1649,11 @@ def _tune_face(image: Image.Image, face, *, natural_retouch: bool = False,
 
 def _composite_on_background(image: Image.Image, alpha: Image.Image, colour) -> Image.Image:
     """Recover true foreground colour in soft edges, then blend; never change the mask."""
+    return Image.composite(_clean_edges(image,alpha),Image.new('RGB',image.size,colour),alpha)
+
+
+def _clean_edges(image: Image.Image, alpha: Image.Image) -> Image.Image:
+    """Recover true foreground colour in soft edges so the cut-out suits any backdrop."""
     import cv2
     import numpy as np
     rgb=np.asarray(image,dtype=np.float32)
@@ -1668,7 +1686,7 @@ def _composite_on_background(image: Image.Image, alpha: Image.Image, colour) -> 
         pull=(np.clip(1-opacity,0,1)*.8)[:,:,None]*(edge&have)[:,:,None]
         corrected=corrected*(1-pull)+inner*pull
         image=Image.fromarray(np.clip(corrected,0,255).round().astype('uint8'))
-    return Image.composite(image,Image.new('RGB',image.size,colour),alpha)
+    return image
 
 
 GREY_SAT_MAX=12       # 95th-percentile chroma below this: black-and-white photo
@@ -1709,8 +1727,14 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
                  refine_framing: bool = False, framing_style: str = 'strict') -> Image.Image:
     if preset not in PRESETS:
         raise ValueError("Unknown size preset")
-    if background not in {"original", "solid"}:
+    if background not in {"original", "solid", "transparent"}:
         raise ValueError("Unknown background mode")
+    # A transparent cut-out is processed exactly like a replaced background;
+    # only the last step differs, so any colour can be put behind it later.
+    cutout=background=='transparent'
+    if cutout:
+        background='solid'
+        bg_color='#ffffff'
     if framing_style not in {"balanced", "strict"}:
         raise ValueError("Unknown framing style")
     _STYLE.value=framing_style
@@ -1903,7 +1927,7 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
     eff_dpi=(box[3]-box[1])/(spec_.height_mm/25.4)
     report['source_dpi']=round(float(eff_dpi))
     if eff_dpi<LOW_DPI:
-        need=int(np.ceil(image.height*LOW_DPI/eff_dpi/100)*100) if eff_dpi>0 else 0
+        need=int(ceil(image.height*LOW_DPI/eff_dpi/100)*100) if eff_dpi>0 else 0
         report['warnings']=[w for w in report['warnings'] if w['code']!='low_face_resolution']
         _add_warning(report,'low_resolution',f"This photo has about {eff_dpi:.0f} pixels per inch at print size, so it may print soft. For a sharp {spec_.name} print, use a photo at least {need} pixels tall (any recent phone camera is enough).")
     image=image.crop(box).resize((width,height),Image.Resampling.LANCZOS)  # out-of-source rows have alpha 0
@@ -1926,13 +1950,23 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
             image=_studio_finish(image,mapped_face,alpha)
         else:
             image=_tune_face(image,mapped_face,natural_retouch=natural_retouch,alpha=alpha)
-    if background=='solid' and foreground is not None:
+    if cutout and foreground is not None:
+        image=_clean_edges(image,alpha)
+    elif background=='solid' and foreground is not None:
         image=_composite_on_background(image,alpha,_rgb(bg_color))
     report['can_export']=not any(warning['severity']=='error' for warning in report['warnings'])
     image = ImageEnhance.Brightness(image).enhance(brightness)
     image = ImageEnhance.Contrast(image).enhance(contrast)
     image = ImageEnhance.Sharpness(image).enhance(sharpness)
+    if cutout and foreground is not None:
+        image=image.convert('RGB');image.putalpha(alpha)
     return image
+
+
+def on_background(image: Image.Image, colour: str) -> Image.Image:
+    """Put a colour behind a transparent cut-out; other photos pass through."""
+    if image.mode!='RGBA':return image
+    return Image.alpha_composite(Image.new('RGBA',image.size,(*_rgb(colour),255)),image).convert('RGB')
 
 
 def sheet_positions(photo: Image.Image, *, spacing_mm: float = 0.0,
@@ -2159,11 +2193,14 @@ def _cached_foreground(image, hair_limit: float | None = None):
 def cached_render_photo(raw: bytes,**options):
     # Layout-only values (copies, margins, export format) never enter this key.
     key=sha256(raw+json.dumps(options,sort_keys=True,allow_nan=False).encode()).hexdigest()
+    # Held for the whole render on purpose: only one heavy render runs at a time,
+    # so two at once cannot exhaust a small server's memory. Others wait their turn.
     with _CACHE_LOCK:
         cached=_cache_get(_PHOTO_CACHE,key)
         if cached is not None:
             data,report=cached
-            return Image.open(BytesIO(data)).convert('RGB'),report
+            cached_image=Image.open(BytesIO(data))
+            return cached_image.convert('RGBA' if cached_image.mode=='RGBA' else 'RGB'),report
         report={}
         photo=render_photo(raw,diagnostics=report,**options)
         data=image_bytes(photo)
