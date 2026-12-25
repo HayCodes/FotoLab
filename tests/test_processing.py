@@ -183,6 +183,12 @@ class ProcessingSafetyTests(unittest.TestCase):
             self.assertEqual(result.size,(413,531))
             self.assertIn(expected,{w['code'] for w in report['warnings']})
 
+    def test_failed_face_model_is_logged(self):
+        with patch('engine._landmarker',side_effect=OSError('libEGL.so.1 missing')):
+            with self.assertLogs('uvicorn.error','ERROR') as logs:
+                self.assertIsNone(e._landmark_geometry(Image.new('RGB',(300,300))))
+        self.assertIn('libEGL',logs.output[0])
+
     def test_multiple_faces_are_not_silently_reduced_to_largest(self):
         def detection(image,diagnostics):
             diagnostics['face_count']=2

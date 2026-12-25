@@ -12,6 +12,7 @@ from threading import RLock, Timer
 from time import monotonic
 from typing import Literal
 from functools import lru_cache, wraps
+import logging
 import os
 
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
@@ -208,6 +209,8 @@ def _landmark_geometry(image: Image.Image) -> dict | None:
         with _LANDMARK_LOCK:
             result=_landmarker().detect(mp.Image(image_format=mp.ImageFormat.SRGB,data=np.ascontiguousarray(np.asarray(sample))))
     except Exception:
+        # The backup detector takes over, but skin cleanup and levelling are lost.
+        logging.getLogger('uvicorn.error').exception('Face landmark model failed')
         return None
     if not result.face_landmarks:return {'count':0}
     faces=[np.array([(p.x*sample.width*sx,p.y*sample.height*sy) for p in f]) for f in result.face_landmarks]
