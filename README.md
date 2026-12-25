@@ -49,7 +49,7 @@ MediaPipe Face Landmarker (478 points, model in `backend/models/face_landmarker.
 
 - level head tilt (roll, 0.8–20°) by rigidly rotating the whole photo around the eye midpoint, then re-measuring;
 - level shoulders on replaced backgrounds by moving the torso only, with head pixels copied bit-for-bit;
-- warn when the head is turned (yaw > 8°) or tilted up/down (pitch > 12°). These are not corrected: doing so would require inventing hidden facial detail, which breaks facial integrity and passport editing rules.
+- warn when the head is turned (yaw > 4°, or one cheek over 15% wider) or the chin is raised (pitch below −6°) or lowered (pitch above 12°), measured with the face centred so its place in the photo does not matter. These are not corrected: doing so would require inventing hidden facial detail, which breaks facial integrity and passport editing rules.
 
 `mediapipe` needs `opencv-python-headless` only; if pip pulls in `opencv-contrib-python`, uninstall it so a single OpenCV build remains.
 

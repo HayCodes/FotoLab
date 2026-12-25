@@ -745,12 +745,28 @@ class PoseTests(unittest.TestCase):
         return [w['code'] for w in d['warnings']]
 
     def test_turned_head_and_lowered_chin_are_flagged(self):
-        codes=self._codes(self._geometry(shift=40.,yaw=2.,pitch=9.))   # one cheek much wider
+        codes=self._codes(self._geometry(shift=40.,yaw=2.,pitch=14.))   # one cheek much wider
         self.assertIn('head_turned',codes);self.assertIn('head_pitched',codes)
 
     def test_straight_on_face_is_not_flagged(self):
         codes=self._codes(self._geometry())
         self.assertNotIn('head_turned',codes);self.assertNotIn('head_pitched',codes)
+
+    def test_chin_limits_allow_for_natural_variation(self):
+        for pitch,flagged in ((8.5,False),(-4.,False),(13.,True),(-7.,True)):
+            with self.subTest(pitch=pitch):
+                self.assertEqual('head_pitched' in self._codes(self._geometry(pitch=pitch)),flagged)
+
+    def test_face_position_does_not_change_the_measured_angles(self):
+        from PIL import ImageOps
+        from skimage import data
+        photo=Image.fromarray(data.astronaut())
+        found=[]
+        for border in ((0,0,0,0),(0,256,0,0),(0,0,0,256),(256,0,0,0)):
+            geometry=e._landmark_geometry(ImageOps.expand(photo,border,fill=(200,200,200)))
+            self.assertLess(geometry['pitch'],e.CHIN_LOWERED_MAX)
+            found.append((geometry['pitch'],geometry['yaw']))
+        self.assertLess(np.ptp(found,axis=0).max(),2.)
 
 
 class BodyExtendTests(unittest.TestCase):

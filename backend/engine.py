@@ -195,6 +195,34 @@ def _landmarker():
 _LANDMARK_LOCK=RLock()
 
 
+def _head_angles(matrix):
+    """Head pitch and yaw in degrees (positive pitch: chin lowered)."""
+    import numpy as np
+    from math import atan2, asin, degrees
+    R=np.array(matrix)[:3,:3]
+    return degrees(atan2(R[2,1],R[2,2])),degrees(asin(float(np.clip(-R[2,0],-1,1))))
+
+
+def _centred_head_angles(rgb, face):
+    """Head pitch and yaw measured with the face in the middle of the picture.
+
+    The model assumes the camera points at the picture's centre, so the same face
+    reads several degrees differently near the top or bottom of a photo.
+    """
+    import cv2
+    import numpy as np
+    import mediapipe as mp
+    low,high=face.min(axis=0),face.max(axis=0)
+    centre=(low+high)/2;scale=256/max(1.,float((high-low).max()))
+    crop=cv2.warpAffine(rgb,np.float32([[scale,0,256-centre[0]*scale],[0,scale,256-centre[1]*scale]]),(512,512),
+                        flags=cv2.INTER_AREA if scale<1 else cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE)
+    with _LANDMARK_LOCK:
+        result=_landmarker().detect(mp.Image(image_format=mp.ImageFormat.SRGB,data=crop))
+    if not result.face_landmarks or not result.facial_transformation_matrixes:return None
+    offsets=[abs(np.mean([p.x for p in f])-.5)+abs(np.mean([p.y for p in f])-.5) for f in result.face_landmarks]
+    return _head_angles(result.facial_transformation_matrixes[int(np.argmin(offsets))])
+
+
 def _landmark_geometry(image: Image.Image) -> dict | None:
     """Measured facial geometry (pixels) from 478 landmarks; None if unavailable.
 
@@ -203,7 +231,7 @@ def _landmark_geometry(image: Image.Image) -> dict | None:
     try:
         import numpy as np
         import mediapipe as mp
-        from math import atan2, asin, degrees
+        from math import atan2, degrees
         sample=image.convert('RGB');sample.thumbnail((1280,1280))
         sx,sy=image.width/sample.width,image.height/sample.height
         with _LANDMARK_LOCK:
@@ -223,8 +251,8 @@ def _landmark_geometry(image: Image.Image) -> dict | None:
     roll=degrees(atan2(right_eye[1]-left_eye[1],right_eye[0]-left_eye[0]))
     yaw=pitch=None
     if result.facial_transformation_matrixes:
-        R=np.array(result.facial_transformation_matrixes[i])[:3,:3]
-        pitch=degrees(atan2(R[2,1],R[2,2]));yaw=degrees(asin(float(np.clip(-R[2,0],-1,1))))
+        pitch,yaw=(_centred_head_angles(np.ascontiguousarray(np.asarray(sample)),pts/(sx,sy))
+                   or _head_angles(result.facial_transformation_matrixes[i]))
     eye_mid=(left_eye+right_eye)/2
     chin=pts[152];top=pts[10]
     span=(float(pts[[234,93,132]][:,0].min()),float(pts[[454,323,361]][:,0].max()))
@@ -1230,7 +1258,10 @@ GLARE_STRENGTH=.45
 # nose-to-cheek width). Beyond these the photo is flagged for a retake.
 TURN_MAX=4.
 ASYM_MAX=1.15
-PITCH_MAX=6.
+# Level faces read about 0 to 8 degrees, depending on the person's features, so the
+# lowered-chin limit sits higher than the raised-chin one.
+CHIN_RAISED_MAX=6.
+CHIN_LOWERED_MAX=12.
 
 
 def _fast_blur(x, sigma: float):
@@ -1887,8 +1918,8 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
             if (yaw is not None and abs(yaw)>TURN_MAX) or asym>ASYM_MAX:
                 side='left' if lw<rw else 'right'
                 _add_warning(report,'head_turned',f"The head is turned to the side (about {abs(yaw or 0):.0f}°; one cheek appears {(asym-1)*100:.0f}% wider), so the ear on the image's {side} side may be hidden. Passport photos need a straight-on face with both ears' positions visible. Turning a head would mean inventing the hidden side of the face, so it is not corrected: retake facing the camera squarely.")
-            if pitch is not None and abs(pitch)>PITCH_MAX:
-                _add_warning(report,'head_pitched',f"The chin is {'raised' if pitch<0 else 'lowered'} about {abs(pitch):.0f}°. This cannot be corrected without reshaping the face; retake with the chin level and eyes looking straight at the camera.")
+            if pitch is not None and not -CHIN_RAISED_MAX<=pitch<=CHIN_LOWERED_MAX:
+                _add_warning(report,'head_pitched',f"The chin looks {'raised' if pitch<0 else 'lowered'}. This cannot be corrected without reshaping the face; retake with the chin level and eyes looking straight at the camera.")
         else:
             angle=_eye_line_angle(image,face)
             if angle is None:
