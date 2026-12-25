@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
@@ -16,8 +17,9 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 import usage_log
-from engine import (ORIGINAL_FRAME, PRESETS, PhotoValidationError, cached_render_photo, image_bytes,
-                    load_photo, make_sheet, on_background, pdf_bytes, word_bytes)
+from engine import (ORIGINAL_FRAME, PRESETS, PhotoValidationError, cached_photo, cached_render_photo, image_bytes,
+                    load_photo, make_sheet, needs_cutout, on_background, pdf_bytes,
+                    preview_bytes, word_bytes)
 
 app = FastAPI(title="Passport Studio API", version="1.0.0")
 # Browsers may call the API only from these sites. PASSPORT_CORS_ORIGINS adds
@@ -107,11 +109,36 @@ def _first_preview(upload_id: str) -> bool:
         return True
 
 
-def _prepare_background(raw: bytes, options: dict) -> None:
+# Renders wait here rather than in a thread, so one the browser has given up on
+# is dropped instead of being processed for nobody. Cut-outs and plain renders
+# queue separately (see the locks in engine.py).
+_CUTOUT_SLOT = asyncio.Lock()
+_PLAIN_SLOT = asyncio.Lock()
+
+
+async def _process(raw: bytes, options: dict, request: Request | None = None, only_if_idle: bool = False):
+    """The processed photo and its report; None if nobody is waiting for it any more."""
+    done = await run_in_threadpool(cached_photo, raw, **options)
+    if done is not None:
+        return done
+    if only_if_idle and (_CUTOUT_SLOT.locked() or _PLAIN_SLOT.locked()):
+        return None
+    slot = _CUTOUT_SLOT if needs_cutout(options) else _PLAIN_SLOT
+    while slot.locked():
+        if request is not None and await request.is_disconnected():
+            return None
+        await asyncio.sleep(.05)
+    async with slot:
+        if request is not None and await request.is_disconnected():
+            return None
+        return await run_in_threadpool(cached_render_photo, raw, **options)
+
+
+async def _prepare_background(raw: bytes, options: dict) -> None:
     # Cutting out the person is the slowest step, so it is done ahead of time
     # while the user looks at the first preview.
     try:
-        cached_render_photo(raw, **_cutout_options(options))
+        await _process(raw, _cutout_options(options))
     except Exception:
         pass
 
@@ -136,6 +163,8 @@ def feedback(body: Feedback):
 
 
 def export_photo(photo, kind, copies, spacing_mm, margin_mm):
+    if kind == "preview":
+        return preview_bytes(photo), "image/webp"
     if kind != "png":
         photo = on_background(photo, "#ffffff")  # only PNG keeps transparency
     if kind in {"png", "jpg"}:
@@ -143,6 +172,8 @@ def export_photo(photo, kind, copies, spacing_mm, margin_mm):
     if kind == "docx":
         return word_bytes(photo, copies=copies, spacing_mm=spacing_mm, margin_mm=margin_mm), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     sheet, _ = make_sheet(photo, copies=copies, spacing_mm=spacing_mm, margin_mm=margin_mm)
+    if kind == "sheet-preview":
+        return preview_bytes(sheet), "image/webp"
     if kind == "pdf":
         return pdf_bytes(sheet), "application/pdf"
     if kind in {"sheet-png", "sheet-jpg"}:
@@ -178,9 +209,9 @@ async def render(
     background_tasks: BackgroundTasks = None,
 ):
     try:
-        if export not in {"png", "jpg", "sheet-png", "sheet-jpg", "docx", "pdf"}:
+        if export not in {"preview", "png", "jpg", "sheet-preview", "sheet-png", "sheet-jpg", "docx", "pdf"}:
             raise ValueError("Unknown export format")
-        if preset == ORIGINAL_FRAME and export not in {"png", "jpg"}:
+        if preset == ORIGINAL_FRAME and export not in {"preview", "png", "jpg"}:
             raise ValueError("Print layouts need a photo size. Choose a size, or download the photo as PNG or JPG.")
         if upload_id:
             raw = _get_upload(upload_id)
@@ -194,33 +225,33 @@ async def render(
                        face_centered=face_centered, natural_retouch=natural_retouch, framing_style=framing_style,
                        straighten=straighten, shoulder_balance=shoulder_balance,
                        refine_framing=refine_framing)
-        # A settings change in the browser cancels the previous request; skip
-        # work nobody is waiting for.
-        if request is not None and await request.is_disconnected():
-            return Response(status_code=499)
+        purpose = request.headers.get("X-Purpose") if request is not None else None
         started = time.monotonic()
-        # Model work is reused across formats and runs off the async request loop.
-        if background in {"solid", "transparent"}:
-            image, report = await run_in_threadpool(cached_render_photo, raw, **_cutout_options(options))
-            if background == "solid":
-                image = await run_in_threadpool(on_background, image, bg_color)
-        else:
-            image, report = await run_in_threadpool(cached_render_photo, raw, **options)
+        wanted = _cutout_options(options) if background in {"solid", "transparent"} else options
+        # "prefetch" is the browser getting other sizes ready while nothing else is
+        # going on; it never competes with something a person is waiting for.
+        result = await _process(raw, wanted, request, only_if_idle=purpose == "prefetch")
+        if result is None:
+            return Response(status_code=204)
+        image, report = result
+        if background == "solid":
+            image = await run_in_threadpool(on_background, image, bg_color)
         data, media = await run_in_threadpool(export_photo, image, export, copies, spacing_mm, margin_mm)
         # Previews are what people look at while adjusting; downloads are what they kept.
-        purpose = request.headers.get("X-Purpose") if request is not None else None
-        usage_log.record("download" if purpose == "download" else "preview",
-                         upload_id, options, export=export, report=report,
-                         ms=round((time.monotonic() - started) * 1000))
-        if upload_id and background == "original" and export == "png" and background_tasks is not None and _first_preview(upload_id):
-            background_tasks.add_task(run_in_threadpool, _prepare_background, raw, options)
+        if purpose != "prefetch":
+            usage_log.record("download" if purpose == "download" else "preview",
+                             upload_id, options, export=export, report=report,
+                             ms=round((time.monotonic() - started) * 1000))
+        if upload_id and background == "original" and export in {"preview", "png"} and background_tasks is not None and _first_preview(upload_id):
+            background_tasks.add_task(_prepare_background, raw, options)
         return Response(data, media_type=media, headers={
             "Cache-Control": "no-store",
             "X-Shoulder-Status": report.get("shoulders", "not-adjusted"),
             "X-Photo-Warnings": json.dumps(report.get("warnings", []), ensure_ascii=True, separators=(",", ":")),
         })
     except PhotoValidationError as exc:
-        usage_log.record("failed", upload_id, options, export=export, report={"warnings": exc.warnings})
+        if purpose != "prefetch":
+            usage_log.record("failed", upload_id, options, export=export, report={"warnings": exc.warnings})
         raise HTTPException(status_code=422, detail={"message": str(exc), "warnings": exc.warnings}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -1,3 +1,6 @@
+/** Small WebP copies for the screen; downloads use ExportType. */
+export type PreviewType = "preview" | "sheet-preview";
+
 export type ExportType = "png" | "jpg" | "sheet-png" | "sheet-jpg" | "docx" | "pdf";
 
 /** Settings that change the processed photograph itself. */

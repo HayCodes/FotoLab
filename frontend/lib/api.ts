@@ -1,4 +1,4 @@
-import type { ExportType, PhotoOptions, PhotoWarning } from "./types";
+import type { ExportType, PhotoOptions, PhotoWarning, PreviewType } from "./types";
 
 const API =
   process.env.NEXT_PUBLIC_API_URL ??
@@ -13,6 +13,9 @@ export class ProcessingError extends Error {
     super(message);
   }
 }
+
+/** The server is busy with something a person is waiting for; try a prefetch later. */
+export class ServerBusyError extends Error {}
 
 async function failure(r: Response): Promise<ProcessingError> {
   let message = "Processing failed";
@@ -42,10 +45,10 @@ export type RenderResult = { blob: Blob; warnings: PhotoWarning[] };
 export async function renderPhoto(
   uploadId: string,
   options: Partial<PhotoOptions>,
-  exportType: ExportType,
+  exportType: ExportType | PreviewType,
   copies?: number,
   signal?: AbortSignal,
-  purpose: "preview" | "download" = "preview",
+  purpose: "preview" | "download" | "prefetch" = "preview",
 ): Promise<RenderResult> {
   const form = new FormData();
   form.append("upload_id", uploadId);
@@ -60,6 +63,7 @@ export async function renderPhoto(
     headers: { "X-Purpose": purpose },
   });
   if (!r.ok) throw await failure(r);
+  if (r.status === 204) throw new ServerBusyError();
   let warnings: PhotoWarning[];
   try {
     warnings = JSON.parse(r.headers.get("X-Photo-Warnings") || "[]");

@@ -1,8 +1,16 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isExpiredUpload, ProcessingError, renderPhoto, sendFeedback, uploadPhoto } from "@/lib/api";
-import { ACCEPTED_TYPES, findPreset, INITIAL_OPTIONS, MAX_UPLOAD_BYTES } from "@/lib/presets";
+import {
+  isExpiredUpload,
+  ProcessingError,
+  renderPhoto,
+  type RenderResult,
+  sendFeedback,
+  ServerBusyError,
+  uploadPhoto,
+} from "@/lib/api";
+import { ACCEPTED_TYPES, findPreset, INITIAL_OPTIONS, MAX_UPLOAD_BYTES, PRESETS } from "@/lib/presets";
 import type { ExportType, Options, PhotoOptions, PhotoWarning, SetOption } from "@/lib/types";
 
 /** An object URL that is revoked when it is replaced or the component unmounts. */
@@ -30,10 +38,20 @@ const DOWNLOAD_NAMES: Record<ExportType, string> = {
 const message = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
 const aborted = (e: unknown) => e instanceof DOMException && e.name === "AbortError";
 
+const MAX_REMEMBERED = 40; // previews are under ~150 KB each
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+// Sliders fire continuously, so they wait for a short rest; other settings do not.
+const withoutSliders = (key: string) => {
+  const { zoom, offset_x, offset_y, ...rest } = JSON.parse(key || "{}"); // eslint-disable-line @typescript-eslint/no-unused-vars
+  return JSON.stringify(rest);
+};
+
 /**
  * Owns the photo workflow: the photo is uploaded once, then each settings
  * change sends only the settings. The print sheet is only built when shown,
- * and changing the number of copies never reprocesses the photo.
+ * and changing the number of copies never reprocesses the photo. Every result
+ * is remembered, and other sizes are fetched while nothing else is going on, so
+ * switching size is usually instant.
  */
 export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
   const [file, setFile] = useState<File | null>(null);
@@ -66,6 +84,14 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
   const uploadRef = useRef({ file, uploadId });
   uploadRef.current = { file, uploadId };
 
+  const remembered = useRef(new Map<string, RenderResult>());
+  const lastKey = useRef("");
+  const remember = useCallback((key: string, result: RenderResult) => {
+    const all = remembered.current;
+    all.set(key, result);
+    if (all.size > MAX_REMEMBERED) all.delete(all.keys().next().value!);
+  }, []);
+
   /** Runs a request; if the server has forgotten the upload, sends it again once. */
   const withUpload = useCallback(async <T,>(run: (id: string) => Promise<T>, signal: AbortSignal) => {
     try {
@@ -85,6 +111,7 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
       if (!f) return;
       if (!ACCEPTED_TYPES.includes(f.type)) return setError("Please select a JPG, PNG, or WebP image.");
       if (f.size > MAX_UPLOAD_BYTES) return setError("File exceeds the 15 MB limit.");
+      remembered.current = new Map();
       setOriginal(f);
       setPreview(null);
       setSheet(null);
@@ -100,6 +127,7 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
   );
 
   const reset = useCallback(() => {
+    remembered.current = new Map();
     setFile(null);
     setUploadId("");
     setOriginal(null);
@@ -127,19 +155,32 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
   // 2. Process the photo whenever a photo setting changes (not the copy count).
   useEffect(() => {
     if (!uploadId) return;
+    const show = (result: RenderResult) => {
+      setPreview(result.blob);
+      setWarnings(result.warnings);
+      setPreviewKey(photoKey);
+    };
+    const slidersOnly = lastKey.current !== photoKey && withoutSliders(lastKey.current) === withoutSliders(photoKey);
+    lastKey.current = photoKey;
+    setError("");
+    const known = remembered.current.get(photoKey);
+    if (known) {
+      setRendering(false);
+      show(known);
+      return;
+    }
+    const memory = remembered.current;
     const abort = new AbortController();
     setRendering(true);
-    setError("");
     const timer = setTimeout(async () => {
       try {
         const result = await withUpload(
-          (id) => renderPhoto(id, JSON.parse(photoKey), "png", undefined, abort.signal),
+          (id) => renderPhoto(id, JSON.parse(photoKey), "preview", undefined, abort.signal),
           abort.signal,
         );
-        if (abort.signal.aborted) return;
-        setPreview(result.blob);
-        setWarnings(result.warnings);
-        setPreviewKey(photoKey);
+        if (abort.signal.aborted || memory !== remembered.current) return;
+        remember(photoKey, result);
+        show(result);
       } catch (e) {
         if (abort.signal.aborted || aborted(e)) return;
         setError(message(e, "Image preview failed"));
@@ -147,15 +188,48 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
       } finally {
         if (!abort.signal.aborted) setRendering(false);
       }
-    }, 300);
+    }, slidersOnly ? 300 : 0);
     return () => {
       clearTimeout(timer);
       abort.abort();
     };
-  }, [uploadId, photoKey, withUpload, setPreview]);
+  }, [uploadId, photoKey, withUpload, remember, setPreview]);
 
   // 3. Build the print sheet only while it is on screen and the photo is ready.
   const previewReady = !!uploadId && previewKey === photoKey;
+
+  // Get the other sizes ready, one at a time, while the user looks at this one.
+  // The server answers "busy" instead of delaying anything a person waits for.
+  useEffect(() => {
+    if (!previewReady) return;
+    const abort = new AbortController();
+    const memory = remembered.current;
+    (async () => {
+      await pause(700);
+      const current = JSON.parse(photoKey);
+      for (const { id: preset } of [...PRESETS].sort((a, b) => Number(!!b.keepsFrame) - Number(!!a.keepsFrame))) {
+        const key = JSON.stringify({ ...current, preset });
+        while (!abort.signal.aborted && !memory.has(key)) {
+          if (document.hidden) {
+            await pause(2000);
+            continue;
+          }
+          try {
+            remember(
+              key,
+              await renderPhoto(uploadId, JSON.parse(key), "preview", undefined, abort.signal, "prefetch"),
+            );
+          } catch (e) {
+            if (abort.signal.aborted || isExpiredUpload(e)) return;
+            if (!(e instanceof ServerBusyError)) break; // shown properly if the user picks this size
+            await pause(2000);
+          }
+        }
+        if (abort.signal.aborted) return;
+      }
+    })();
+    return () => abort.abort();
+  }, [previewReady, photoKey, uploadId, remember]);
   const wantedSheet = `${exportKey}|${copies}`;
   const keepsFrame = !!findPreset(options.preset).keepsFrame;
   useEffect(() => {
@@ -163,7 +237,7 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
     const abort = new AbortController();
     setSheetBusy(true);
     withUpload(
-      (id) => renderPhoto(id, JSON.parse(exportKey), "sheet-png", copies, abort.signal),
+      (id) => renderPhoto(id, JSON.parse(exportKey), "sheet-preview", copies, abort.signal),
       abort.signal,
     )
       .then((result) => {

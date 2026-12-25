@@ -314,6 +314,45 @@ class ProcessingSafetyTests(unittest.TestCase):
             usage_log._conn.close()
         with self.assertRaises(main.HTTPException):main.feedback(main.Feedback(upload_id='x',rating=5))
 
+    def test_plain_render_does_not_wait_for_a_cutout(self):
+        import threading
+        started,release=threading.Event(),threading.Event()
+        def process(raw,diagnostics,**options):
+            if options.get('background')=='transparent':started.set();release.wait(5)
+            diagnostics['warnings']=[];return Image.new('RGB',(40,50))
+        async def scenario():
+            uid=main._store_upload(raw_image())
+            with patch('engine.render_photo',side_effect=process) as render:
+                slow=asyncio.create_task(main.render(upload_id=uid,background='transparent',export='preview'))
+                await asyncio.to_thread(started.wait,5)
+                class Req:
+                    def __init__(self,purpose,gone=False):self.headers={'X-Purpose':purpose};self.gone=gone
+                    async def is_disconnected(self):return self.gone
+                try:
+                    quick=await asyncio.wait_for(main.render(upload_id=uid,export='preview'),2)
+                    busy=await main.render(upload_id=uid,preset='uk',export='preview',request=Req('prefetch'))
+                    left=await main.render(upload_id=uid,preset='uk',background='transparent',export='preview',request=Req('preview',True))
+                    again=await main.render(upload_id=uid,export='preview',request=Req('prefetch'))
+                finally:release.set()
+                await slow
+                return quick,busy,left,again,render.call_count
+        quick,busy,left,again,calls=asyncio.run(scenario())
+        self.assertEqual((quick.status_code,quick.media_type),(200,'image/webp'))
+        self.assertEqual(busy.status_code,204)   # a prefetch never competes
+        self.assertEqual(left.status_code,204)   # abandoned while queued: not processed
+        self.assertEqual(again.status_code,200)  # already processed: served at once
+        self.assertEqual(calls,2)
+
+    def test_tilted_and_original_size_share_one_model_run(self):
+        photo=Image.new('RGB',(300,400),(200,200,200));ImageDraw.Draw(photo).ellipse((80,60,220,400),fill=(90,60,50))
+        cut=foreground((300,400))
+        with patch('rembg.remove',return_value=cut) as model,patch('engine._background_session'):
+            e._cached_foreground(photo,100.)
+            level=e._rotate_upright(photo,5,(150,150))
+            result=e._cached_foreground(level,100.,(photo,5,(150,150)))
+        self.assertEqual(model.call_count,1)
+        self.assertEqual((result.size,result.mode),((300,400),'RGBA'))
+
     def test_original_size_keeps_the_uploaded_frame(self):
         raw=raw_image((640,480))
         with patch('engine._face_box',return_value=FACE), patch('engine._eye_line_angle',return_value=None), \

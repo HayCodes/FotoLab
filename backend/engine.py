@@ -11,7 +11,7 @@ import json
 from threading import RLock, Timer
 from time import monotonic
 from typing import Literal
-from functools import lru_cache
+from functools import lru_cache, wraps
 import os
 
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps, UnidentifiedImageError
@@ -469,7 +469,11 @@ def _key_hair_edge(image: Image.Image, a, hair_limit: float | None = None):
     return out
 
 
-def _remove_background(image: Image.Image, hair_limit: float | None = None) -> Image.Image:
+def _model_mask(image: Image.Image) -> Image.Image:
+    """The cut-out model's own mask for this photo (its slowest step), cached."""
+    key='mask'+sha256(image.tobytes()).hexdigest()+str(image.size)
+    with _CACHE_LOCK:cached=_cache_get(_SEGMENT_CACHE,key)
+    if cached is not None:return Image.open(BytesIO(cached[0])).convert('L')
     try:
         from rembg import remove
     except ImportError as exc:
@@ -485,13 +489,31 @@ def _remove_background(image: Image.Image, hair_limit: float | None = None) -> I
         raise RuntimeError("Background model could not load. Check the service internet connection for its first download and try again.") from last
     if not isinstance(rgba, Image.Image):
         raise RuntimeError("Background removal returned an invalid result")
-    rgba=rgba.convert("RGBA")
-    if rgba.size!=image.size:return rgba
+    mask=rgba.convert("RGBA").getchannel('A')
+    if mask.size==image.size:
+        output=BytesIO();mask.save(output,format='PNG',compress_level=1)
+        with _CACHE_LOCK:_cache_put(_SEGMENT_CACHE,key,output.getvalue(),{},SEGMENT_CACHE_ITEMS,SEGMENT_CACHE_BYTES)
+    return mask
+
+
+def _remove_background(image: Image.Image, hair_limit: float | None = None, tilt=None) -> Image.Image:
+    """Cut the person out. `tilt` is (photo before levelling, angle, centre): the
+    model then runs on that photo and its mask is turned, so levelled sizes and
+    Original size share one model run. Edges are still refined on `image` itself."""
+    if tilt is None:
+        mask=_model_mask(image)
+    else:
+        source,angle,centre=tilt
+        mask=_model_mask(source)
+        if mask.size==source.size:mask=_rotate_upright(mask,angle,centre).convert('L')
+    if mask.size!=image.size:
+        raise RuntimeError("Background removal returned an invalid result")
+    result=image.convert('RGBA')
     try:
-        result=image.convert('RGBA');result.putalpha(_refine_alpha(image.convert('RGB'),rgba.getchannel('A'),hair_limit))
-        return result
+        result.putalpha(_refine_alpha(image.convert('RGB'),mask,hair_limit))
     except Exception:
-        return rgba
+        result.putalpha(mask)
+    return result
 
 
 def _rgb(hexcode: str) -> tuple[int, int, int]:
@@ -687,6 +709,16 @@ def _collar_zone(shape, left: float, right: float, bottom: float):
 
 
 def _fabric_fill(rgb, known, hole, seed: int, src=None):
+    """Fill `hole` with matching clothing, working only on the rows that hold clothing."""
+    import numpy as np
+    rows=np.nonzero((known|hole).any(1))[0]
+    y0=max(0,int(rows[0])-16) if len(rows) else 0
+    out=rgb.astype(np.float32)
+    out[y0:]=_fabric_patch(out[y0:],known[y0:],hole[y0:],seed,None if src is None else src[y0:],min(hole.shape))
+    return out
+
+
+def _fabric_patch(rgb, known, hole, seed: int, src, extent: int):
     """Fill a narrow `hole` with clothing matching the `known` body around it.
 
     Colour comes from normalised blurs of the known fabric at growing radii, so
@@ -704,7 +736,7 @@ def _fabric_fill(rgb, known, hole, seed: int, src=None):
     def nblur(sig):
         w=gb(m,sig)
         return gb(rgb*m[...,None],sig)/np.maximum(w,1e-4)[...,None],w
-    s=max(2.,min(H,W)*.012)
+    s=max(2.,extent*.012)     # scales follow the whole photo, not just these rows
     # Coarse to fine, each level blended in by how much known fabric it sees (no steps).
     mid=np.broadcast_to(rgb[known].mean(0) if known.any() else np.zeros(3,np.float32),rgb.shape).copy()
     for sig in (s*27,s*9,s*3,s):
@@ -721,7 +753,7 @@ def _fabric_fill(rgb, known, hole, seed: int, src=None):
         known=known&(e<=np.percentile(e[known],70)*1.15)
     det=np.zeros_like(rgb); wsum=np.zeros(hole.shape,np.float32); left=hole.copy()
     ys,xs=np.nonzero(hole)
-    r=max(8,int(min(H,W)*.25))
+    r=max(8,int(extent*.25))
     # Take texture from fabric near the hole: a short horizontal reach keeps the
     # collar, placket and buttons in the middle of the shirt from being copied out.
     hw=int(xs.max()-xs.min())+1
@@ -1209,6 +1241,37 @@ def _fast_blur(x, sigma: float):
 
 
 def _studio_skin(image: Image.Image, pts, strength: float = 1.0) -> Image.Image:
+    """Run the skin cleanup on the face region only; nothing outside it changes."""
+    import numpy as np
+    pts=np.asarray(pts,dtype=np.float32)
+    oval=pts[FACE_OVAL]; pad=.25*float(np.ptp(oval[:,0]))
+    x0,y0=(max(0,int(v)) for v in oval.min(0)-pad)
+    x1,y1=(min(m,int(np.ceil(v))) for m,v in zip(image.size,oval.max(0)+pad))
+    if x1-x0<8 or y1-y0<8:return image
+    out=image.convert('RGB')
+    out.paste(_skin_cleanup(out.crop((x0,y0,x1,y1)),pts-np.array([x0,y0],np.float32),strength),(x0,y0))
+    return out
+
+
+def _above_shoulders(step):
+    """Hair steps change nothing below the chin, so they skip those rows."""
+    @wraps(step)
+    def run(image, alpha, pts, *strands):
+        import numpy as np
+        pts_=np.asarray(pts); oval=pts_[FACE_OVAL]
+        bottom=int(np.ceil(oval[:,1].max()+.35*float(np.ptp(oval[:,0]))))
+        if alpha is None or bottom<16 or bottom>=image.height*.95:
+            return step(image,alpha,pts,*strands)
+        area=(0,0,image.width,bottom)
+        head=image.crop(area)
+        part=step(head,alpha.crop(area),pts,*(None if v is None else v[:,:bottom] for v in strands))
+        if part is head:return image
+        out=image.copy();out.paste(part,(0,0))
+        return out
+    return run
+
+
+def _skin_cleanup(image: Image.Image, pts, strength: float = 1.0) -> Image.Image:
     """Landmark-guided studio cleanup: removes shine/sweat glare and evens mottling.
 
     Works only inside the face outline, never on eyes, brows or lips, and never moves
@@ -1335,6 +1398,7 @@ def _studio_finish(image: Image.Image, face, alpha: Image.Image | None = None) -
 
 
 
+@_above_shoulders
 def _hair_tone(image: Image.Image, alpha: Image.Image | None, pts) -> Image.Image:
     """Deepen backlit, greyish hair (hair only: above the brows, outside the face)."""
     import cv2
@@ -1458,6 +1522,7 @@ def _hair_zone(rgb, a, pts) -> dict | None:
                 zone=near_body*upper*allowed*fade*(1-skin_like)*np.clip(a/.5,0,1))
 
 
+@_above_shoulders
 def _hair_tips(image: Image.Image, alpha: Image.Image | None, pts) -> Image.Image:
     """Even out backlit hair to the person's own darkest hair colour.
 
@@ -1539,6 +1604,7 @@ def _strand_map(image: Image.Image, box, size, face_w: float):
     return np.stack(out)
 
 
+@_above_shoulders
 def _hair_curls(image: Image.Image, alpha: Image.Image | None, pts, strands) -> Image.Image:
     """Define curls: lift the source's own coil highlights and calm speckle in the hair.
 
@@ -1578,6 +1644,7 @@ HAIR_BLACK_FADE=(45.,70.)
 HAIR_NEUTRAL=.8
 
 
+@_above_shoulders
 def _hair_depth(image: Image.Image, alpha: Image.Image | None, pts) -> Image.Image:
     """Deepen already-dark hair to a neutral studio black.
 
@@ -1759,7 +1826,7 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
     report.clear()
     report['warnings']=[]
     if background=='solid':_rgb(bg_color)
-    image=load_photo(raw)
+    image=load_photo(raw); tilt=None
     width,height=image.size if keep_frame else photo_pixels(PRESETS[preset])
     if min(image.size)<128:
         _add_warning(report,'insufficient_resolution','Upload a higher-resolution portrait; this photo is too small for reliable processing.','error')
@@ -1794,6 +1861,7 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
                             'pitch':None if geometry['pitch'] is None else round(geometry['pitch'],1)}
             if straighten and .8<=abs(angle)<=20:
                 # Rigid whole-photo rotation: face proportions are untouched.
+                tilt=(image,angle,geometry['eye_mid'])
                 image=_rotate_upright(image,angle,geometry['eye_mid'])
                 rotated=_landmark_geometry(image)
                 if rotated and rotated.get('face') and abs(rotated['roll'])<abs(angle):
@@ -1846,11 +1914,11 @@ def render_photo(raw: bytes, *, preset: str = "35x45", background: str = "origin
         hair_limit=float((face[1]+EYE_IN_FACE*face[3])*image.height)
     foreground=None
     if background=='solid':
-        foreground=_cached_foreground(image,hair_limit)
+        foreground=_cached_foreground(image,hair_limit,tilt)
         _validate_foreground(foreground,image.size,report)
     elif refine_framing:
         try:
-            foreground=_cached_foreground(image,hair_limit)
+            foreground=_cached_foreground(image,hair_limit,tilt)
             _validate_foreground(foreground,image.size,report)
         except (RuntimeError,ImportError):
             foreground=None
@@ -2134,8 +2202,16 @@ def pdf_bytes(sheet: Image.Image) -> bytes:
     return out.getvalue()
 
 
-_CACHE_TTL=180
-_CACHE_LOCK=RLock()
+# As long as an upload is kept (main.py), so later changes never redo the cut-out.
+_CACHE_TTL=30*60
+SEGMENT_CACHE_ITEMS=12
+SEGMENT_CACHE_BYTES=24*1024*1024
+_CACHE_LOCK=RLock()      # only for quick cache reads and writes, never while rendering
+# One cut-out and one plain render may run at once; more of either wait their turn,
+# so a small server's memory cannot be exhausted, and a quick size change never
+# waits behind a slow cut-out.
+_CUTOUT_LOCK=RLock()
+_PLAIN_LOCK=RLock()
 _PHOTO_CACHE=OrderedDict()
 _SEGMENT_CACHE=OrderedDict()
 _CACHE_TIMERS={}
@@ -2183,37 +2259,57 @@ def clear_processing_cache():
         _SEGMENT_CACHE.clear()
 
 
-def _cached_foreground(image, hair_limit: float | None = None):
+def _cached_foreground(image, hair_limit: float | None = None, tilt=None):
     key=sha256(image.tobytes()).hexdigest()+str(image.size)+str(None if hair_limit is None else round(hair_limit))
-    with _CACHE_LOCK:
-        cached=_cache_get(_SEGMENT_CACHE,key)
+    with _CUTOUT_LOCK:
+        with _CACHE_LOCK:cached=_cache_get(_SEGMENT_CACHE,key)
         if cached is None:
-            foreground=_remove_background(image,hair_limit)
+            foreground=_remove_background(image,hair_limit,tilt)
             # Invalid masks are never cached as successful replacements.
             _validate_foreground(foreground,image.size,{})
-            output=BytesIO();foreground.getchannel('A').save(output,format='PNG')
+            output=BytesIO();foreground.getchannel('A').save(output,format='PNG',compress_level=1)
             alpha_bytes=output.getvalue()
-            _cache_put(_SEGMENT_CACHE,key,alpha_bytes,{},2,16*1024*1024)
+            with _CACHE_LOCK:_cache_put(_SEGMENT_CACHE,key,alpha_bytes,{},SEGMENT_CACHE_ITEMS,SEGMENT_CACHE_BYTES)
         else:
             alpha_bytes,_=cached
-        result=image.convert('RGBA')
-        result.putalpha(Image.open(BytesIO(alpha_bytes)).copy())
-        return result
+    result=image.convert('RGBA')
+    result.putalpha(Image.open(BytesIO(alpha_bytes)).copy())
+    return result
+
+
+def _photo_key(raw: bytes, options: dict) -> str:
+    # Layout-only values (copies, margins, export format) never enter this key.
+    return sha256(raw+json.dumps(options,sort_keys=True,allow_nan=False).encode()).hexdigest()
+
+
+def needs_cutout(options: dict) -> bool:
+    return options.get('background','original')!='original' or bool(options.get('refine_framing'))
+
+
+def cached_photo(raw: bytes, **options):
+    """An already processed photo and its report, or None. Never waits for a render."""
+    with _CACHE_LOCK:cached=_cache_get(_PHOTO_CACHE,_photo_key(raw,options))
+    if cached is None:return None
+    data,report=cached
+    image=Image.open(BytesIO(data))
+    return image.convert('RGBA' if image.mode=='RGBA' else 'RGB'),report
 
 
 def cached_render_photo(raw: bytes,**options):
-    # Layout-only values (copies, margins, export format) never enter this key.
-    key=sha256(raw+json.dumps(options,sort_keys=True,allow_nan=False).encode()).hexdigest()
-    # Held for the whole render on purpose: only one heavy render runs at a time,
-    # so two at once cannot exhaust a small server's memory. Others wait their turn.
-    with _CACHE_LOCK:
-        cached=_cache_get(_PHOTO_CACHE,key)
-        if cached is not None:
-            data,report=cached
-            cached_image=Image.open(BytesIO(data))
-            return cached_image.convert('RGBA' if cached_image.mode=='RGBA' else 'RGB'),report
+    with _CUTOUT_LOCK if needs_cutout(options) else _PLAIN_LOCK:
+        cached=cached_photo(raw,**options)
+        if cached is not None:return cached
         report={}
         photo=render_photo(raw,diagnostics=report,**options)
-        data=image_bytes(photo)
-        _cache_put(_PHOTO_CACHE,key,data,report,8,32*1024*1024)
+        output=BytesIO();photo.save(output,format='PNG',compress_level=1)
+        with _CACHE_LOCK:_cache_put(_PHOTO_CACHE,_photo_key(raw,options),output.getvalue(),report,8,48*1024*1024)
         return photo.copy(),deepcopy(report)
+
+
+PREVIEW_MAX_SIDE=1200
+
+def preview_bytes(image: Image.Image) -> bytes:
+    """A small, quick-to-download copy for the screen; downloads stay full quality."""
+    small=image.copy();small.thumbnail((PREVIEW_MAX_SIDE,PREVIEW_MAX_SIDE),Image.Resampling.LANCZOS)
+    output=BytesIO();small.save(output,format='WEBP',quality=88,method=2)
+    return output.getvalue()
