@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 import usage_log
-from engine import (ORIGINAL_FRAME, PRESETS, PhotoValidationError, cached_photo, cached_render_photo, image_bytes,
+from engine import (ORIGINAL_FRAME, PRESETS, PhotoValidationError, at_uploaded_size, cached_photo, cached_render_photo, image_bytes,
                     load_photo, make_sheet, needs_cutout, on_background, pdf_bytes,
                     preview_bytes, word_bytes)
 
@@ -234,6 +234,8 @@ async def render(
         if result is None:
             return Response(status_code=204)
         image, report = result
+        if preset == ORIGINAL_FRAME and export in {"png", "jpg"}:
+            image = await run_in_threadpool(at_uploaded_size, raw, image)
         if background == "solid":
             image = await run_in_threadpool(on_background, image, bg_color)
         data, media = await run_in_threadpool(export_photo, image, export, copies, spacing_mm, margin_mm)

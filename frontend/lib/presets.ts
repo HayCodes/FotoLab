@@ -25,7 +25,7 @@ export const PRESETS: Preset[] = [
     id: ORIGINAL_SIZE,
     name: "as uploaded",
     label: "Original size",
-    details: "Same size and shape as your photo; only the background changes",
+    details: "Same size and shape as your photo, with no cropping",
     copyCounts: [],
     keepsFrame: true,
   },

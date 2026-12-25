@@ -31,11 +31,33 @@ async function failure(r: Response): Promise<ProcessingError> {
   return new ProcessingError(message, warnings, r.status);
 }
 
+const RETRY_DELAYS = [1000, 2000, 4000, 8000];
+
+/**
+ * fetch that rides out short outages (a dropped connection, the server
+ * restarting) by trying again, and explains the problem if they last.
+ */
+async function send(path: string, init: RequestInit, retry = true): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const r = await fetch(`${API}${path}`, init);
+      if (r.status !== 502 && r.status !== 504) return r;
+    } catch (e) {
+      if (init.signal?.aborted) throw e;
+    }
+    if (!retry || attempt >= RETRY_DELAYS.length) {
+      throw new ProcessingError("We couldn't reach the server. Check your internet connection, then try again.");
+    }
+    await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS[attempt]));
+    init.signal?.throwIfAborted();
+  }
+}
+
 /** Sends the photo once; later requests refer to it by id. */
 export async function uploadPhoto(file: File, signal?: AbortSignal): Promise<string> {
   const form = new FormData();
   form.append("photo", file);
-  const r = await fetch(`${API}/api/upload`, { method: "POST", body: form, signal });
+  const r = await send("/api/upload", { method: "POST", body: form, signal });
   if (!r.ok) throw await failure(r);
   return (await r.json()).upload_id;
 }
@@ -55,13 +77,14 @@ export async function renderPhoto(
   for (const [key, value] of Object.entries(options)) form.append(key, String(value));
   form.append("export", exportType);
   if (copies !== undefined) form.append("copies", String(copies));
-  const r = await fetch(`${API}/api/render`, {
+  const init = {
     method: "POST",
     body: form,
     signal,
     // Lets the anonymous usage log tell adjustments apart from kept results.
     headers: { "X-Purpose": purpose },
-  });
+  };
+  const r = await send("/api/render", init, purpose !== "prefetch");
   if (!r.ok) throw await failure(r);
   if (r.status === 204) throw new ServerBusyError();
   let warnings: PhotoWarning[];

@@ -114,7 +114,7 @@ def photo_pixels(preset: Preset) -> tuple[int, int]:
     return round(preset.width_mm / 25.4 * DPI), round(preset.height_mm / 25.4 * DPI)
 
 
-def load_photo(raw: bytes) -> Image.Image:
+def load_photo(raw: bytes, full_size: bool = False) -> Image.Image:
     if not raw or len(raw) > MAX_UPLOAD_BYTES:
         raise ValueError("Upload a photo smaller than 15 MB")
     try:
@@ -125,7 +125,7 @@ def load_photo(raw: bytes) -> Image.Image:
             raise ValueError("Image exceeds the 30 megapixel processing limit")
         im.load()
         im = ImageOps.exif_transpose(im).convert("RGB")
-        if max(im.size) > WORK_MAX_SIDE:
+        if max(im.size) > WORK_MAX_SIDE and not full_size:
             im.thumbnail((WORK_MAX_SIDE, WORK_MAX_SIDE), Image.Resampling.LANCZOS)
         return im
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
@@ -2304,6 +2304,30 @@ def cached_render_photo(raw: bytes,**options):
         output=BytesIO();photo.save(output,format='PNG',compress_level=1)
         with _CACHE_LOCK:_cache_put(_PHOTO_CACHE,_photo_key(raw,options),output.getvalue(),report,8,48*1024*1024)
         return photo.copy(),deepcopy(report)
+
+
+def at_uploaded_size(raw: bytes, image: Image.Image) -> Image.Image:
+    """Bring an Original-size result back to the uploaded photo's own pixel size.
+
+    Large photos are processed at WORK_MAX_SIDE. The result is enlarged and the
+    fine detail that shrinking removed is added back from the upload itself.
+    """
+    import cv2
+    import numpy as np
+    with _PLAIN_LOCK:   # large photos need memory: one at a time
+        full=load_photo(raw,full_size=True)
+        if full.size==image.size:return image
+        size=full.size
+        source=np.asarray(full);del full
+        soft=cv2.resize(np.asarray(load_photo(raw)),size,interpolation=cv2.INTER_CUBIC)
+        out=cv2.resize(np.asarray(image),size,interpolation=cv2.INTER_CUBIC)
+        for y in range(0,size[1],256):   # in strips, to keep memory low
+            rows=slice(y,y+256)
+            detail=source[rows].astype(np.int16)-soft[rows]
+            if out.shape[2]==4:   # never bring back old background at a cut-out's edge
+                detail[out[rows,:,3]<255]=0
+            out[rows,:,:3]=np.clip(out[rows,:,:3]+detail,0,255)
+        return Image.fromarray(out)
 
 
 PREVIEW_MAX_SIDE=1200

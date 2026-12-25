@@ -38,7 +38,7 @@ export function PhotoStudio({ title }: { title: React.ReactNode }) {
       {studio.ready && <FeedbackBar rating={studio.rating} onRate={studio.rate} />}
       {/* Passport rule checks do not apply when the photo keeps its own size. */}
       {!studio.keepsFrame && <ReviewNotes warnings={studio.warnings} />}
-      <ErrorBanner message={studio.error} onDismiss={studio.dismissError} />
+      <ErrorBanner message={studio.error} onDismiss={studio.dismissError} onRetry={studio.retry} />
       <ExportSection
         enabled={studio.ready && !studio.error}
         singleOnly={studio.keepsFrame}

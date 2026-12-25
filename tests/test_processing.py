@@ -371,6 +371,24 @@ class ProcessingSafetyTests(unittest.TestCase):
         self.assertEqual(max(big.size),e.WORK_MAX_SIDE)
         self.assertEqual(e.load_photo(raw_image()).size,(600,800))
 
+    def test_original_size_downloads_at_the_uploaded_size(self):
+        rng=np.random.default_rng(3)
+        photo=Image.fromarray(rng.integers(100,112,(3200,2400,3),dtype=np.uint8))
+        out=BytesIO();photo.save(out,'PNG');raw=out.getvalue()
+        working=e.load_photo(raw)
+        async def request(kind):
+            with patch('engine.render_photo',return_value=working):
+                r=await main.render(photo=UploadFile(filename='p.png',file=BytesIO(raw)),preset='original',export=kind)
+            return Image.open(BytesIO(r.body))
+        saved=asyncio.run(request('png'))
+        self.assertEqual(saved.size,(2400,3200))
+        # An unedited photo comes back as it was uploaded, fine detail included.
+        self.assertLess(np.abs(np.asarray(saved).astype(int)-np.asarray(photo)).mean(),1.5)
+        self.assertEqual(asyncio.run(request('jpg')).size,(2400,3200))
+        self.assertEqual(max(asyncio.run(request('preview')).size),e.PREVIEW_MAX_SIDE)
+        cut=working.convert('RGBA');cut.putalpha(Image.new('L',working.size,0))
+        self.assertEqual((e.at_uploaded_size(raw,cut).size,e.at_uploaded_size(raw,cut).mode),((2400,3200),'RGBA'))
+
     def test_low_resolution_photo_without_landmarks_renders(self):
         small=Image.new('RGB',(300,400),'#8aa');ImageDraw.Draw(small).ellipse((90,90,210,240),fill='#e0b090')
         raw=BytesIO();small.save(raw,'JPEG')

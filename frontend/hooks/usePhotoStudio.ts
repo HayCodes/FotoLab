@@ -68,6 +68,9 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
   const [sheetBusy, setSheetBusy] = useState(false);
   const [downloading, setDownloading] = useState<ExportType | null>(null);
   const [error, setError] = useState("");
+  // Bumped by "Try again" to repeat a failed upload or preview.
+  const [attempt, setAttempt] = useState(0);
+  const [failed, setFailed] = useState(false);
 
   const { copies, ...exportOptions } = options;
   // What the preview needs from the server. A replaced background is fetched
@@ -119,6 +122,7 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
       setSheetKey("");
       setWarnings([]);
       setError("");
+      setFailed(false);
       setUploadId("");
       setOptions(INITIAL_OPTIONS);
       setFile(f);
@@ -137,20 +141,25 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
     setSheetKey("");
     setWarnings([]);
     setError("");
+    setFailed(false);
     setOptions(INITIAL_OPTIONS);
   }, [setOriginal, setPreview, setSheet]);
 
   // 1. Upload the photo once per file.
   useEffect(() => {
-    if (!file) return;
+    if (!file || uploadRef.current.uploadId) return;
     const abort = new AbortController();
     setUploading(true);
     uploadPhoto(file, abort.signal)
       .then(setUploadId)
-      .catch((e) => !aborted(e) && setError(message(e, "Upload failed")))
+      .catch((e) => {
+        if (abort.signal.aborted || aborted(e)) return;
+        setError(message(e, "Upload failed"));
+        setFailed(true);
+      })
       .finally(() => !abort.signal.aborted && setUploading(false));
     return () => abort.abort();
-  }, [file]);
+  }, [file, attempt]);
 
   // 2. Process the photo whenever a photo setting changes (not the copy count).
   useEffect(() => {
@@ -163,6 +172,7 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
     const slidersOnly = lastKey.current !== photoKey && withoutSliders(lastKey.current) === withoutSliders(photoKey);
     lastKey.current = photoKey;
     setError("");
+    setFailed(false);
     const known = remembered.current.get(photoKey);
     if (known) {
       setRendering(false);
@@ -183,6 +193,10 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
         show(result);
       } catch (e) {
         if (abort.signal.aborted || aborted(e)) return;
+        // Never leave another size's result on screen under this size's name.
+        setPreview(null);
+        setPreviewKey("");
+        setFailed(true);
         setError(message(e, "Image preview failed"));
         setWarnings(e instanceof ProcessingError ? e.warnings : []);
       } finally {
@@ -193,7 +207,7 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
       clearTimeout(timer);
       abort.abort();
     };
-  }, [uploadId, photoKey, withUpload, remember, setPreview]);
+  }, [uploadId, photoKey, attempt, withUpload, remember, setPreview]);
 
   // 3. Build the print sheet only while it is on screen and the photo is ready.
   const previewReady = !!uploadId && previewKey === photoKey;
@@ -339,6 +353,13 @@ export function usePhotoStudio({ sheetVisible }: { sheetVisible: boolean }) {
     resetFraming,
     download,
     dismissError: () => setError(""),
+    retry: failed
+      ? () => {
+          setError("");
+          setFailed(false);
+          setAttempt((n) => n + 1);
+        }
+      : undefined,
   };
 }
 
